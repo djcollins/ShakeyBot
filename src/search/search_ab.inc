@@ -421,7 +421,6 @@ Score negamax(chess::Board &board,
                 // accidentally treat a stale search-stack entry as the
                 // previous move inside the null-move search.
                 const SearchStackEntry saved_null_stack = search_stack[ply + 1];
-                const NeuralAccumulator saved_null_accum = neural_accumulator_stack[ply + 1];
                 clear_search_stack_entry(ply + 1);
                 search_make_null_move(board, ply, stats, config);
                 const Score null_score = [&]()
@@ -443,7 +442,6 @@ Score negamax(chess::Board &board,
                 }();
                 search_unmake_null_move(board);
                 search_stack[ply + 1] = saved_null_stack;
-                neural_accumulator_stack[ply + 1] = saved_null_accum;
                 if (stats.stopped)
                     return 0;
                 if (null_score >= beta && null_score < MATE_BOUND)
@@ -530,7 +528,7 @@ Score negamax(chess::Board &board,
                 // Preliminary qsearch verification .
                 Score score = -qsearch(board, ply + 1, -probCutBeta, -probCutBeta + ONE_CP, stats, config, tt, control);
                 // If the qsearch held, perform the reduced-depth search.
-                if (score >= probCutBeta)
+                if (!stats.stopped && score >= probCutBeta)
                 {
                     ++stats.probcut_qs_passes;
                     ++stats.probcut_searches;
@@ -1111,8 +1109,6 @@ Score negamax(chess::Board &board,
         if (is_badcap_stage)
             ++stats.badcap_searched;
         search_make_move(board, move, ply, stats, config);
-        if (ply + 1 <= MAX_PLY)
-            search_stack[ply + 1].in_check = board.inCheck();
         Score score;
         if (first_move)
         {
@@ -1192,7 +1188,7 @@ Score negamax(chess::Board &board,
                 tt,
                 control);
             // If reduced search looks promising, confirm at full depth (still null-window).
-            if (score > alpha && did_reduce)
+            if (!stats.stopped && score > alpha && did_reduce)
             {
                 if (depth >= 10 && is_quiet)
                     ++stats.quiet_researched_ge10;
@@ -1211,7 +1207,7 @@ Score negamax(chess::Board &board,
                     control);
             }
             // If it still beats alpha, run full-window re-search to verify exact value.
-            if (score > alpha && score < beta)
+            if (!stats.stopped && score > alpha && score < beta)
             {
                 if (depth >= 10 && is_quiet)
                     ++stats.quiet_researched_ge10;

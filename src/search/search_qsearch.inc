@@ -108,7 +108,7 @@ Score qsearch(chess::Board &board,
         chess::Move best_move_local = chess::Move::NO_MOVE;
         for (int i = 0; i < evasions.size(); ++i)
         {
-            if (hard_stop(control, stats))
+            if ((i & 31) == 0 && hard_stop(control, stats))
                 return 0;
             const chess::Move move = evasions[i];
             if (ply + 1 <= MAX_PLY)
@@ -295,7 +295,7 @@ Score qsearch(chess::Board &board,
     chess::Move best_move_local = chess::Move::NO_MOVE;
     for (int i = 0; i < count; ++i)
     {
-        if (hard_stop(control, stats))
+        if ((i & 31) == 0 && hard_stop(control, stats))
             return 0;
         const chess::Move move = scored[i].move;
         const bool is_cap = board.isCapture(move) || (move.typeOf() == chess::Move::ENPASSANT);

@@ -1,9 +1,8 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
-#include <sstream>
 #include <thread>
-#include <unordered_set>
+#include <sstream>
 
 #include "fast_engine/engine.hpp"
 
@@ -22,6 +21,33 @@ namespace fast_engine
             double best_move_subtree_share = 0.0;
             std::uint8_t root_tt_quality = ROOT_TTQ_NONE;
         };
+
+        static bool valid_search_position(const chess::Board &board) noexcept
+        {
+            using chess::Color;
+            using chess::PieceType;
+
+            if (board.pieces(PieceType::KING, Color::WHITE).count() != 1 ||
+                board.pieces(PieceType::KING, Color::BLACK).count() != 1)
+                return false;
+
+            constexpr std::uint64_t BACK_RANKS = 0xFF000000000000FFULL;
+            if (board.pieces(PieceType::PAWN).getBits() & BACK_RANKS)
+                return false;
+
+            const chess::Square white_king = board.kingSq(Color::WHITE);
+            const chess::Square black_king = board.kingSq(Color::BLACK);
+            if (static_cast<bool>(chess::attacks::king(white_king) &
+                                  chess::Bitboard::fromSquare(black_king)))
+                return false;
+
+            const bool white_in_check = board.isAttacked(white_king, Color::BLACK);
+            const bool black_in_check = board.isAttacked(black_king, Color::WHITE);
+            if (white_in_check && black_in_check)
+                return false;
+            return !((board.sideToMove() == Color::WHITE && black_in_check) ||
+                     (board.sideToMove() == Color::BLACK && white_in_check));
+        }
 
         static Score score_abs(Score value) noexcept
         {
@@ -178,7 +204,7 @@ namespace fast_engine
             tb.enabled = true;
             const int available = std::max(0, limits.movetime_ms - tb.overhead_ms);
             tb.hard_ms = available;
-            tb.soft_ms = (available * 95) / 100; // 95% soft limit
+            tb.soft_ms = static_cast<int>((static_cast<std::int64_t>(available) * 95) / 100);
             return tb;
         }
 
@@ -227,8 +253,17 @@ namespace fast_engine
     {
         if (move == chess::Move::NO_MOVE)
             return false;
+        const chess::Piece moving = board.at(move.from());
+        if (moving == chess::Piece::NONE)
+            return false;
+
         chess::Movelist moves;
-        chess::movegen::legalmoves(moves, const_cast<chess::Board &>(board));
+        const int piece_mask = 1 << static_cast<int>(moving.type());
+        const bool capture = board.isCapture(move) || move.typeOf() == chess::Move::ENPASSANT;
+        if (capture)
+            chess::movegen::legalmoves<chess::movegen::MoveGenType::CAPTURE>(moves, board, piece_mask);
+        else
+            chess::movegen::legalmoves<chess::movegen::MoveGenType::QUIET>(moves, board, piece_mask);
         for (const auto &m : moves)
         {
             if (m == move)
@@ -298,12 +333,13 @@ namespace fast_engine
                                     chess::Move root_best,
                                     int max_len)
     {
-        std::ostringstream pv;
+        std::string pv;
+        pv.reserve(static_cast<std::size_t>(max_len) * 6U);
         int written = 0;
 
         if (root_best != chess::Move::NO_MOVE && is_legal_move(root, root_best))
         {
-            pv << chess::uci::moveToUci(root_best);
+            pv += chess::uci::moveToUci(root_best);
             ++written;
             root.makeMove(root_best);
         }
@@ -312,9 +348,9 @@ namespace fast_engine
             return "";
         }
 
-        std::unordered_set<std::uint64_t> seen;
-        seen.reserve(static_cast<std::size_t>(max_len + 2));
-        seen.insert(root.hash());
+        std::array<std::uint64_t, 18> seen{};
+        int seen_count = 1;
+        seen[0] = root.hash();
 
         while (written < max_len)
         {
@@ -328,14 +364,26 @@ namespace fast_engine
             // Stop PV extraction if the TT line loops back to a seen position.
             root.makeMove(move);
             const std::uint64_t hash = root.hash();
-            if (!seen.insert(hash).second)
+            bool repeated = false;
+            for (int i = 0; i < seen_count; ++i)
+            {
+                if (seen[i] == hash)
+                {
+                    repeated = true;
+                    break;
+                }
+            }
+            if (repeated)
                 break;
+            if (seen_count < static_cast<int>(seen.size()))
+                seen[seen_count++] = hash;
 
-            pv << ' ' << chess::uci::moveToUci(move);
+            pv += ' ';
+            pv += chess::uci::moveToUci(move);
             ++written;
         }
 
-        return pv.str();
+        return pv;
     }
 
     static chess::Move probe_root_tt_move(const chess::Board &board,
@@ -425,8 +473,8 @@ namespace fast_engine
     {
         if (mb < 1)
             mb = 1;
-        config_.hash_mb = static_cast<int>(mb);
         tt_.resize(TranspositionTable::entries_for_mb(mb));
+        config_.hash_mb = static_cast<int>(mb);
     }
     bool Engine::search_position(chess::Board &board,
                                  int depth,
@@ -434,7 +482,11 @@ namespace fast_engine
                                  std::atomic<bool> *external_stop,
                                  IterationCallback on_iter)
     {
-        const int max_depth = (depth > 0 ? depth : config_.search_depth);
+        result = SearchResult{};
+        if (!valid_search_position(board))
+            return false;
+
+        const int max_depth = std::clamp(depth > 0 ? depth : config_.search_depth, 1, 128);
 
         // Depth-only search, but still allow an external stop request (UCI "stop").
         SearchControl control{};
@@ -457,8 +509,9 @@ namespace fast_engine
                                      int depth,
                                      SearchResult &result)
     {
+        result = SearchResult{};
         chess::Board b;
-        if (!b.setFen(fen))
+        if (!b.setFen(fen) || !valid_search_position(b))
             return false;
         return search_position(b, depth, result);
     }
@@ -469,58 +522,47 @@ namespace fast_engine
                                  std::atomic<bool> *external_stop,
                                  IterationCallback on_iter)
     {
-        // Depth-limited always wins.
-        if (limits.depth > 0)
-        {
-            return search_position(board, limits.depth, result, external_stop, on_iter);
-        }
+        result = SearchResult{};
+        if (!valid_search_position(board))
+            return false;
 
-        // "go infinite" and "go ponder": search until externally stopped.
-        // If no external stop is provided, we fall back to a large depth-limited search.
         const bool want_infinite = limits.infinite || limits.ponder;
-        if (want_infinite)
-        {
-            constexpr int ABS_MAX_DEPTH = 128; // matches UCI option max and MAX_PLY guards
-
-            SearchControl control{};
-            control.time_enabled = false;
-            // Initialize start so that per-iteration info time/nps are relative to
-            // the beginning of this ponder/infinite search, not the steady_clock epoch.
-            control.start = std::chrono::steady_clock::now();
-            control.external_stop = external_stop;
-
-            const bool keep = (external_stop != nullptr);
-            return search_position_impl(board,
-                                        ABS_MAX_DEPTH,
-                                        (external_stop ? &control : nullptr),
-                                        result,
-                                        on_iter,
-                                        /*keep_searching_at_max_depth=*/keep);
-        }
-
         const auto stm = board.sideToMove();
-        const TimeBudget tb = compute_time_budget(limits, stm, config_);
+        const TimeBudget tb = want_infinite ? TimeBudget{} : compute_time_budget(limits, stm, config_);
 
-        // If no time data, fall back to depth-limited defaults.
-        if (!tb.enabled)
+        // With no explicit constraint, retain the configured fixed-depth fallback.
+        if (!want_infinite && limits.depth <= 0 && !tb.enabled && limits.node_limit == 0)
         {
             return search_position(board, config_.search_depth, result, external_stop, on_iter);
         }
 
         SearchControl control{};
-        control.time_enabled = true;
         control.start = std::chrono::steady_clock::now();
-        control.soft_deadline = control.start + std::chrono::milliseconds(tb.soft_ms);
-        control.hard_deadline = control.start + std::chrono::milliseconds(tb.hard_ms);
         control.external_stop = external_stop;
+        control.node_limit = limits.node_limit;
+        if (tb.enabled)
+        {
+            control.time_enabled = true;
+            control.soft_deadline = control.start + std::chrono::milliseconds(tb.soft_ms);
+            control.hard_deadline = control.start + std::chrono::milliseconds(tb.hard_ms);
+        }
 
-        const int max_depth = (config_.max_depth_timed > 0) ? config_.max_depth_timed : config_.search_depth;
+        constexpr int ABS_MAX_DEPTH = 128;
+        const int max_depth = want_infinite
+                                  ? ABS_MAX_DEPTH
+                                  : (limits.depth > 0
+                                         ? std::min(limits.depth, ABS_MAX_DEPTH)
+                                         : ((config_.max_depth_timed > 0)
+                                                ? config_.max_depth_timed
+                                                : ABS_MAX_DEPTH));
+        const bool have_control = external_stop || tb.enabled || limits.node_limit > 0;
+        const bool keep_searching = want_infinite && external_stop && limits.node_limit == 0;
         return search_position_impl(board,
                                     max_depth,
-                                    &control,
+                                    have_control ? &control : nullptr,
                                     result,
                                     on_iter,
-                                    /*keep_searching_at_max_depth=*/false);
+                                    keep_searching);
     }
 
     bool Engine::search_position_impl(chess::Board &board,
@@ -615,6 +657,7 @@ namespace fast_engine
 
         bool have_prev = false;
         Score prev_score = 0;
+        int deepest_completed_depth = 0;
         std::vector<RootMove> root_moves;
 
         // Diagnostics: track how often the root PV first move changes late (depth >= 10).
@@ -628,6 +671,11 @@ namespace fast_engine
         for (;;)
         {
             if (!keep_searching_at_max_depth && cur_depth > max_depth)
+            {
+                break;
+            }
+
+            if (control && control->node_limit > 0 && total_stats.nodes >= control->node_limit)
             {
                 break;
             }
@@ -683,6 +731,8 @@ namespace fast_engine
                 SearchStats iter_stats{};
                 iter_stats.depth_requested = depth_to_search;
                 ++root_attempts;
+                if (control)
+                    control->nodes_before_search = total_stats.nodes;
 
                 ok = find_best_move(
                     board,
@@ -733,7 +783,6 @@ namespace fast_engine
 
                 total_stats.is_mate = iter_stats.is_mate;
                 total_stats.is_draw = iter_stats.is_draw;
-                total_stats.depth_reached = std::max(total_stats.depth_reached, iter_stats.depth_reached);
 
                 if (total_stats.root_branching_factor == 0)
                 {
@@ -783,6 +832,8 @@ namespace fast_engine
                 SearchStats iter_stats{};
                 iter_stats.depth_requested = depth_to_search;
                 ++root_attempts;
+                if (control)
+                    control->nodes_before_search = total_stats.nodes;
 
                 alpha = -INF;
                 beta = INF;
@@ -833,7 +884,6 @@ namespace fast_engine
                 total_stats.neural_accumulator.check_failures += iter_stats.neural_accumulator.check_failures;
                 total_stats.is_mate = iter_stats.is_mate;
                 total_stats.is_draw = iter_stats.is_draw;
-                total_stats.depth_reached = std::max(total_stats.depth_reached, iter_stats.depth_reached);
 
                 if (total_stats.root_branching_factor == 0)
                 {
@@ -887,6 +937,7 @@ namespace fast_engine
             has_best = last_stats.has_best_move;
             best_move = iter_best_move;
             best_score = iter_best_score;
+            deepest_completed_depth = depth_to_search;
             final_root_telemetry = iter_root_telemetry;
             total_aspiration_retries += iter_root_telemetry.aspiration_retries;
             total_aspiration_fail_lows += iter_root_telemetry.aspiration_fail_lows;
@@ -976,7 +1027,7 @@ namespace fast_engine
         result.has_best_move = has_best;
 
         result.nodes = total_stats.nodes;
-        result.depth_reached = total_stats.depth_reached;
+        result.depth_reached = deepest_completed_depth;
         result.depth_requested = total_stats.depth_requested;
         result.nps = nps;
         result.time_seconds = elapsed;
@@ -1025,6 +1076,18 @@ namespace fast_engine
         result.final_bestmove_gap = final_root_telemetry.best_move_gap;
         result.final_bestmove_subtree_share = final_root_telemetry.best_move_subtree_share;
         result.final_root_tt_quality = final_root_telemetry.root_tt_quality;
+
+        if (config_.ponder && result.has_best_move)
+        {
+            chess::Board ponder_board = board;
+            ponder_board.makeMove(result.best_move);
+            const chess::Move ponder = probe_root_tt_move(ponder_board, tt_);
+            if (is_legal_move(ponder_board, ponder))
+            {
+                result.ponder_move = ponder;
+                result.has_ponder_move = true;
+            }
+        }
 
         return result.has_best_move;
     }

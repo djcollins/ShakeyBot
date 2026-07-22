@@ -556,7 +556,7 @@ public:
         ne.passed_w = passed_pawns_from_bits(Color::WHITE, pw, pb);
         ne.passed_b = passed_pawns_from_bits(Color::BLACK, pb, pw);
 
-        // Replacement policy: fill empty slot first, else overwrite slot 0.
+        // Replacement policy: fill empty slot first, then use hash bits above the bucket index.
         for (auto &ent : b.e)
         {
             if (!ent.used)
@@ -565,8 +565,9 @@ public:
                 return ent;
             }
         }
-        b.e[0] = ne;
-        return b.e[0];
+        PawnHashEntry &victim = b.e[(k >> 17) & (PAWN_HASH_CLUSTER_SIZE - 1)];
+        victim = ne;
+        return victim;
     }
 
 private:

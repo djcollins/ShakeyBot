@@ -42,8 +42,8 @@ struct EvalCacheEntry
     std::uint8_t _pad[3] = {0, 0, 0};
 };
 
-constexpr int EVAL_CACHE_CLUSTER_SIZE = 4;
-constexpr std::size_t EVAL_CACHE_BUCKETS = (1u << 20); // 1,048,576 buckets => ~4.2M entries
+constexpr int EVAL_CACHE_CLUSTER_SIZE = 1;
+constexpr std::size_t EVAL_CACHE_BUCKETS = (1u << 20); // 1,048,576 direct-mapped entries (~16MB)
 
 struct EvalCacheBucket
 {
@@ -176,6 +176,9 @@ static inline std::uint64_t eval_config_signature(const EngineConfig &cfg)
     return h;
 }
 
+thread_local const EngineConfig *active_eval_config = nullptr;
+thread_local std::uint64_t active_eval_config_signature = 0ULL;
+
 
 static inline std::uint64_t eval_cache_key(const Board &board, const EngineConfig &cfg)
 {
@@ -185,12 +188,13 @@ static inline std::uint64_t eval_cache_key(const Board &board, const EngineConfi
     // correctness and simplicity.
     std::uint64_t k = board.hash();
 
-    const std::uint64_t sig = eval_config_signature(cfg);
+    const std::uint64_t sig = active_eval_config == &cfg
+                                  ? active_eval_config_signature
+                                  : eval_config_signature(cfg);
 
     // Combine and diffuse.
     k ^= rotl64(sig, 17);
     k ^= 0xC0FFEE1234ABCDEFULL;
-    k |= 1ULL; // avoid 0 as a sentinel (extremely unlikely but free).
     return k;
 }
 
@@ -206,7 +210,7 @@ public:
 
     void clear()
     {
-        // Bump generation instead of memset'ing ~64MB per game.
+        // Bump generation instead of clearing ~16MB per game.
         ++gen_;
         if (gen_ == 0)
         {
@@ -235,9 +239,22 @@ public:
     {
         EvalCacheBucket &b = table_[static_cast<std::size_t>(key) & mask_];
 
-        // Pseudo-random replacement to avoid hotspots.
-        const int victim = static_cast<int>((key >> 1) & (EVAL_CACHE_CLUSTER_SIZE - 1));
-        EvalCacheEntry &e = b.e[victim];
+        EvalCacheEntry *victim = nullptr;
+        for (int i = 0; i < EVAL_CACHE_CLUSTER_SIZE; ++i)
+        {
+            if (b.e[i].gen != gen_ || b.e[i].key == key)
+            {
+                victim = &b.e[i];
+                break;
+            }
+        }
+        if (!victim)
+        {
+            constexpr int BUCKET_INDEX_BITS = 20;
+            const int index = static_cast<int>((key >> BUCKET_INDEX_BITS) & (EVAL_CACHE_CLUSTER_SIZE - 1));
+            victim = &b.e[index];
+        }
+        EvalCacheEntry &e = *victim;
         e.key = key;
         e.eval_white_pov_cp = v;
         e.gen = gen_;

@@ -4,6 +4,7 @@
 
 # Build outputs
 build/
+/build_copy_*/
 release/
 out/
 cmake-build-*/

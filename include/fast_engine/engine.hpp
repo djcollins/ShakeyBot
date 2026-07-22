@@ -33,6 +33,8 @@ namespace fast_engine
         Score score = 0;
         chess::Move best_move{};
         bool has_best_move = false;
+        chess::Move ponder_move{};
+        bool has_ponder_move = false;
 
         // Time and speed
         double time_seconds = 0.0;
@@ -145,6 +147,7 @@ namespace fast_engine
         int winc_ms = 0;    // "go winc"
         int binc_ms = 0;    // "go binc"
         int movestogo = -1; // "go movestogo"
+        std::uint64_t node_limit = 0; // "go nodes N"; 0 means unlimited
 
         bool infinite = false; // "go infinite"
         bool ponder = false;   // "go ponder"

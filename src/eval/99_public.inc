@@ -318,22 +318,61 @@ Score evaluate_white_pov_with_accumulator(const Board &board,
 Score evaluate_for_side_to_move_with_config(const Board &board,
                                             const EngineConfig &cfg)
 {
-    // Side-to-move perspective: positive is good for the player to move.
-    // Add a small tempo bonus in the middlegame only to avoid endgame zugzwang artifacts.
-    const int phase_0_256 = compute_phase_0_256(board);
-
-
     const Score white_pov = evaluate_white_pov_with_config(board, cfg);
     const Score stm = (board.sideToMove() == Color::WHITE) ? white_pov : -white_pov;
+    return stm + tempo_bonus_for_side_to_move(board, cfg);
+}
 
-    const Score tempo = static_cast<Score>((static_cast<std::int64_t>(cfg.tempo_bonus_cp) * (256 - phase_0_256) + 128) / 256);
+Score tempo_bonus_for_side_to_move(const Board &board,
+                                   const EngineConfig &cfg) noexcept
+{
+    if (cfg.tempo_bonus_cp == 0)
+        return 0;
 
-    return stm + tempo;
+    const int phase_units_remaining =
+        static_cast<int>(board.pieces(PieceType::KNIGHT).count()) * PHASE_KNIGHT +
+        static_cast<int>(board.pieces(PieceType::BISHOP).count()) * PHASE_BISHOP +
+        static_cast<int>(board.pieces(PieceType::ROOK).count()) * PHASE_ROOK +
+        static_cast<int>(board.pieces(PieceType::QUEEN).count()) * PHASE_QUEEN;
+    return tempo_bonus_for_phase_units(phase_units_remaining, cfg);
+}
+
+Score tempo_bonus_for_phase_units(int phase_units_remaining,
+                                  const EngineConfig &cfg) noexcept
+{
+    if (cfg.tempo_bonus_cp == 0)
+        return 0;
+
+    // Taper initiative away in sparse endings to avoid zugzwang artifacts.
+    const int phase = std::max(0, TOTAL_PHASE - phase_units_remaining);
+    const int phase_0_256 = (phase * 256 + TOTAL_PHASE / 2) / TOTAL_PHASE;
+    return static_cast<Score>(
+        (static_cast<std::int64_t>(cfg.tempo_bonus_cp) * (256 - phase_0_256) + 128) / 256);
 }
 
 void clear_eval_cache()
 {
     eval_cache_table().clear();
+}
+
+void begin_eval_cache_search(const EngineConfig &cfg)
+{
+    active_eval_config_signature = eval_config_signature(cfg);
+    active_eval_config = &cfg;
+}
+
+void end_eval_cache_search(const EngineConfig &cfg) noexcept
+{
+    if (active_eval_config == &cfg)
+    {
+        active_eval_config = nullptr;
+        active_eval_config_signature = 0ULL;
+    }
+}
+
+bool probe_eval_cache(const Board &board, const EngineConfig &cfg, Score &out) noexcept
+{
+    return eval_cache_table().probe(eval_cache_key(board, cfg), out);
 }
 
 bool load_neural_simple_model(const std::string &path, std::string &error)
@@ -510,6 +549,19 @@ bool update_neural_accumulator_for_move(const NeuralAccumulator &parent,
     if (cfg.eval_backend == EvalBackend::NeuralHalfkpQuantAccum)
         return update_neural_halfkp_quant_accumulator_for_move_impl(parent, board, move, child, stats);
     return update_neural_simple_accumulator_for_move_impl(parent, board, move, child, stats);
+}
+
+bool materialize_neural_halfkp_quant_accumulator_for_move(const NeuralAccumulator &parent,
+                                                          const Board &child_board,
+                                                          const chess::Move &move,
+                                                          chess::Piece moving,
+                                                          chess::Piece captured,
+                                                          chess::Piece castling_rook,
+                                                          NeuralAccumulator &child,
+                                                          NeuralAccumulatorStats *stats)
+{
+    return materialize_neural_halfkp_quant_accumulator_for_move_impl(
+        parent, child_board, move, moving, captured, castling_rook, child, stats);
 }
 
 // ----- Debug accessors (White POV) -----

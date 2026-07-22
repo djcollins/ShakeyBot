@@ -48,7 +48,7 @@ public:
         ne.king_sq = king_sq;
         ne.penalty = compute();
 
-        // Replacement policy: fill empty slot first, else overwrite slot 0.
+        // Replacement policy: fill empty slot first, then use hash bits above the bucket index.
         for (auto &ent : b.e)
         {
             if (!ent.used)
@@ -57,8 +57,9 @@ public:
                 return ent.penalty;
             }
         }
-        b.e[0] = ne;
-        return b.e[0].penalty;
+        KingCoverHashEntry &victim = b.e[(k >> 15) & 1ULL];
+        victim = ne;
+        return victim.penalty;
     }
 
 private:

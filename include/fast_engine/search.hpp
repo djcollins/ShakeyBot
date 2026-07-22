@@ -89,6 +89,11 @@ namespace fast_engine
 
         // Optional external stop flag, used by UCI "stop".
         std::atomic<bool> *external_stop = nullptr;
+
+        // Optional cumulative node cap. find_best_move() resets SearchStats for
+        // each aspiration attempt, so the engine supplies the preceding total.
+        std::uint64_t node_limit = 0;
+        std::uint64_t nodes_before_search = 0;
     };
 
     // If Engine passes a non-null root move list into find_best_move(), the root search

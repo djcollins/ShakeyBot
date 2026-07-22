@@ -409,7 +409,7 @@ static inline void neural_simple_accumulator_add_feature(NeuralAccumulator &accu
     const NeuralSimpleModel &model = neural_simple_model();
     const int hidden_size = model.hidden_size;
     const float *const row = model.w1.data() + static_cast<std::size_t>(feature) * hidden_size;
-    float *const dst = accum.pre_activation.data();
+    float *const dst = accum.storage.pre_activation.data();
     if (sign > 0.0f)
     {
         for (int h = 0; h < hidden_size; ++h)
@@ -440,7 +440,7 @@ static inline Score evaluate_neural_simple_accumulator_white_pov(const NeuralAcc
         return 0;
 
     return neural_simple_output_to_cp(
-        neural_simple_output_from_hidden(model, accum.pre_activation.data()),
+        neural_simple_output_from_hidden(model, accum.storage.pre_activation.data()),
         model.output_scale_cp);
 }
 
@@ -464,7 +464,7 @@ static inline void refresh_neural_simple_accumulator_impl(const Board &board,
     accum.quantized = false;
     accum.halfkp = false;
     accum.valid = false;
-    std::memcpy(accum.pre_activation.data(),
+    std::memcpy(accum.storage.pre_activation.data(),
                 model.b1.data(),
                 static_cast<std::size_t>(model.hidden_size) * sizeof(float));
 
@@ -487,8 +487,8 @@ static inline void copy_neural_simple_accumulator_impl(const NeuralAccumulator &
     child.quantized = false;
     child.halfkp = false;
     child.valid = parent.valid;
-    std::memcpy(child.pre_activation.data(),
-                parent.pre_activation.data(),
+    std::memcpy(child.storage.pre_activation.data(),
+                parent.storage.pre_activation.data(),
                 static_cast<std::size_t>(hidden) * sizeof(float));
 }
 

@@ -32,17 +32,34 @@ namespace fast_engine
     Score evaluate_for_side_to_move_with_config(const chess::Board &board,
                                                 const EngineConfig &cfg);
 
+    // Phase-tapered side-to-move initiative term used by both public evaluation
+    // and the search's accumulator-aware evaluation path.
+    Score tempo_bonus_for_side_to_move(const chess::Board &board,
+                                       const EngineConfig &cfg) noexcept;
+    Score tempo_bonus_for_phase_units(int phase_units_remaining,
+                                      const EngineConfig &cfg) noexcept;
+
     // Clears the full evaluation cache (used to avoid cross-game cache effects).
     // This does not affect the TT or other search heuristics.
     void clear_eval_cache();
+    void begin_eval_cache_search(const EngineConfig &cfg);
+    void end_eval_cache_search(const EngineConfig &cfg) noexcept;
+    bool probe_eval_cache(const chess::Board &board, const EngineConfig &cfg, Score &out) noexcept;
 
     constexpr int NEURAL_ACCUM_MAX_HIDDEN = 512;
 
     struct NeuralAccumulator
     {
-        alignas(64) std::array<float, NEURAL_ACCUM_MAX_HIDDEN> pre_activation{};
-        alignas(64) std::array<std::int32_t, NEURAL_ACCUM_MAX_HIDDEN> quant_pre_activation{};
-        alignas(64) std::array<std::array<std::int32_t, NEURAL_ACCUM_MAX_HIDDEN>, 2> halfkp_quant_pre_activation{};
+        union Storage
+        {
+            std::array<float, NEURAL_ACCUM_MAX_HIDDEN> pre_activation;
+            std::array<std::int32_t, NEURAL_ACCUM_MAX_HIDDEN> quant_pre_activation;
+            std::array<std::array<std::int32_t, NEURAL_ACCUM_MAX_HIDDEN>, 2> halfkp_quant_pre_activation;
+
+            Storage() : halfkp_quant_pre_activation{} {}
+        };
+
+        alignas(64) Storage storage{};
         int hidden_size = 0;
         std::uint64_t board_hash = 0ULL;
         bool quantized = false;
@@ -107,6 +124,14 @@ namespace fast_engine
                                             const EngineConfig &cfg,
                                             NeuralAccumulator &child,
                                             NeuralAccumulatorStats *stats = nullptr);
+    bool materialize_neural_halfkp_quant_accumulator_for_move(const NeuralAccumulator &parent,
+                                                              const chess::Board &child_board,
+                                                              const chess::Move &move,
+                                                              chess::Piece moving,
+                                                              chess::Piece captured,
+                                                              chess::Piece castling_rook,
+                                                              NeuralAccumulator &child,
+                                                              NeuralAccumulatorStats *stats = nullptr);
     Score evaluate_white_pov_with_accumulator(const chess::Board &board,
                                               const EngineConfig &cfg,
                                               NeuralAccumulator *accum,
