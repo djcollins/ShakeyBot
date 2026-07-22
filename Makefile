@@ -9,6 +9,9 @@ MODE ?= debug
 # CPU target: auto, baseline, avx2, or avx512. Auto uses runtime dispatch.
 CPU ?= auto
 
+# Link-time optimization for release builds. Set LTO=0 to disable.
+LTO ?= 1
+
 # Project layout.
 SRC_DIR     := src
 APP_DIR     := apps
@@ -44,6 +47,10 @@ LDLIBS   :=
 
 ifeq ($(MODE),release)
   CXXFLAGS += -O3 -DNDEBUG
+  ifeq ($(LTO),1)
+    CXXFLAGS += -flto
+    LDFLAGS += -flto
+  endif
 else
   CXXFLAGS += -O0 -g
 endif

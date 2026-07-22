@@ -38,6 +38,8 @@ Release build:
 mingw32-make.exe MODE=release
 ```
 
+Release builds enable link-time optimization by default. Pass `LTO=0` to disable it.
+
 Output binary:
 
 - `build/bin/ShakeyBot.exe`
@@ -98,6 +100,13 @@ position startpos
 go depth 12
 ```
 
+Fixed-node searches are also supported:
+
+```text
+position startpos
+go nodes 100000
+```
+
 You can also search from a FEN:
 
 ```text
@@ -111,6 +120,16 @@ Stop / exit:
 stop
 quit
 ```
+
+## Smoke Test
+
+After a release build, run the UCI, parser, node-limit, ponder, and accumulator checks with:
+
+```powershell
+python docs/uci_smoke_test.py --engine build/bin/ShakeyBot.exe
+```
+
+Pass `--skip-neural` when testing a source-only build without the release model.
 
 ## Estimated Strength
 

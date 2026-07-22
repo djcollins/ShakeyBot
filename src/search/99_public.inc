@@ -119,11 +119,17 @@ bool find_best_move(chess::Board &board,
                     Score beta,
                     SearchControl *control)
 {
+    ScopedEvalCacheSearch eval_cache_scope(config);
     (void)allow_iid;
     stats = SearchStats{};
     stats.depth_requested = depth;
     clear_search_stack_entry(0);
-    reset_neural_accumulator_stack();
+    search_stack[0].phase_units_remaining =
+        static_cast<int>(board.pieces(chess::PieceType::KNIGHT).count()) +
+        static_cast<int>(board.pieces(chess::PieceType::BISHOP).count()) +
+        2 * static_cast<int>(board.pieces(chess::PieceType::ROOK).count()) +
+        4 * static_cast<int>(board.pieces(chess::PieceType::QUEEN).count());
+    clear_neural_accumulator_entry(0);
     if (neural_accumulator_backend_active(config))
         refresh_neural_accumulator_for_config(board, config, neural_accumulator_stack[0], &stats.neural_accumulator);
 
@@ -254,7 +260,7 @@ bool find_best_move(chess::Board &board,
                 &tt,
                 control);
             // if it improves alpha, confirm with full window
-            if (score > alpha && score < beta)
+            if (!stats.stopped && score > alpha && score < beta)
             {
                 if (depth >= 10 && is_quiet_root)
                     ++stats.quiet_researched_ge10;
@@ -319,7 +325,6 @@ void reset_search_heuristics()
         for (int f = 0; f < 64; ++f)
             for (int t = 0; t < 64; ++t)
                 counter_moves[s][f][t] = none;
-    std::memset(cont_history, 0, sizeof(cont_history));
     std::memset(capture_history, 0, sizeof(capture_history));
     std::memset(pawn_history, 0, sizeof(pawn_history));
     std::memset(cont_history_pc, 0, sizeof(cont_history_pc));

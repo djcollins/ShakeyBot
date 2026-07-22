@@ -592,7 +592,7 @@ static inline void neural_quant_accumulator_add_feature(NeuralAccumulator &accum
     const NeuralQuantModel &model = neural_quant_model();
     const int hidden_size = model.hidden_size;
     const std::int16_t *const row = model.w1.data() + static_cast<std::size_t>(feature) * hidden_size;
-    std::int32_t *const dst = accum.quant_pre_activation.data();
+    std::int32_t *const dst = accum.storage.quant_pre_activation.data();
     if (sign > 0)
         neural_quant_add_i16_row_to_i32(dst, row, hidden_size);
     else
@@ -618,7 +618,7 @@ static inline Score evaluate_neural_quant_accumulator_white_pov(const NeuralAccu
 
     return neural_quant_output_to_cp(
         model,
-        neural_quant_output_from_hidden(model, accum.quant_pre_activation.data()));
+        neural_quant_output_from_hidden(model, accum.storage.quant_pre_activation.data()));
 }
 
 static inline void refresh_neural_quant_accumulator_impl(const Board &board,
@@ -641,7 +641,7 @@ static inline void refresh_neural_quant_accumulator_impl(const Board &board,
     accum.quantized = true;
     accum.halfkp = false;
     accum.valid = false;
-    std::memcpy(accum.quant_pre_activation.data(),
+    std::memcpy(accum.storage.quant_pre_activation.data(),
                 model.b1.data(),
                 static_cast<std::size_t>(model.hidden_size) * sizeof(std::int32_t));
 
@@ -664,8 +664,8 @@ static inline void copy_neural_quant_accumulator_impl(const NeuralAccumulator &p
     child.quantized = true;
     child.halfkp = false;
     child.valid = parent.valid;
-    std::memcpy(child.quant_pre_activation.data(),
-                parent.quant_pre_activation.data(),
+    std::memcpy(child.storage.quant_pre_activation.data(),
+                parent.storage.quant_pre_activation.data(),
                 static_cast<std::size_t>(hidden) * sizeof(std::int32_t));
 }
 

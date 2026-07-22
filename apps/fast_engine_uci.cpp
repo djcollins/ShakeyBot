@@ -1,6 +1,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <cctype>
 #include <iomanip>
@@ -11,6 +12,12 @@
 #include <atomic>
 #include <vector>
 #include <filesystem>
+#include <exception>
+#include <stdexcept>
+#include <utility>
+#include <charconv>
+#include <system_error>
+#include <limits>
 
 #include "chess.hpp"
 #include "fast_engine/engine.hpp"
@@ -34,7 +41,11 @@ static bool parse_bool_option(std::string v)
 {
     for (char &c : v)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return v == "1" || v == "true" || v == "yes" || v == "on";
+    if (v == "1" || v == "true" || v == "yes" || v == "on")
+        return true;
+    if (v == "0" || v == "false" || v == "no" || v == "off")
+        return false;
+    throw std::invalid_argument("expected boolean value");
 }
 
 static const char *eval_backend_uci_name(EvalBackend backend) noexcept
@@ -295,6 +306,147 @@ static std::string trim(const std::string &s)
     return rtrim(ltrim(s));
 }
 
+static bool is_uci_command(const std::string &line, const std::string_view command) noexcept
+{
+    return line.size() >= command.size() &&
+           line.compare(0, command.size(), command) == 0 &&
+           (line.size() == command.size() ||
+            std::isspace(static_cast<unsigned char>(line[command.size()])));
+}
+
+static bool valid_fen_board_layout(const std::string_view layout) noexcept
+{
+    int ranks = 1;
+    int files = 0;
+    for (const char c : layout)
+    {
+        if (c == '/')
+        {
+            if (files != 8 || ranks >= 8)
+                return false;
+            ++ranks;
+            files = 0;
+        }
+        else if (c >= '1' && c <= '8')
+        {
+            files += c - '0';
+            if (files > 8)
+                return false;
+        }
+        else if (std::string_view("pnbrqkPNBRQK").find(c) != std::string_view::npos)
+        {
+            if (++files > 8)
+                return false;
+        }
+        else
+            return false;
+    }
+    return ranks == 8 && files == 8;
+}
+
+static bool valid_fen_counter(const std::string_view text, int minimum, int maximum) noexcept
+{
+    if (text.empty())
+        return false;
+    int value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        value < minimum || value > maximum)
+        return false;
+    return true;
+}
+
+static bool validate_position_board(const chess::Board &board, std::string &error)
+{
+    using chess::Color;
+    using chess::Piece;
+    using chess::PieceType;
+    using chess::Square;
+
+    for (const Color color : {Color::WHITE, Color::BLACK})
+    {
+        if (board.pieces(PieceType::KING, color).count() != 1)
+        {
+            error = "FEN must contain exactly one king per side";
+            return false;
+        }
+
+        const int pawns = board.pieces(PieceType::PAWN, color).count();
+        const int knights = board.pieces(PieceType::KNIGHT, color).count();
+        const int bishops = board.pieces(PieceType::BISHOP, color).count();
+        const int rooks = board.pieces(PieceType::ROOK, color).count();
+        const int queens = board.pieces(PieceType::QUEEN, color).count();
+        if (pawns > 8 || board.us(color).count() > 16)
+        {
+            error = "FEN contains impossible piece counts";
+            return false;
+        }
+
+        const int promoted_material = std::max(0, knights - 2) +
+                                      std::max(0, bishops - 2) +
+                                      std::max(0, rooks - 2) +
+                                      std::max(0, queens - 1);
+        if (promoted_material > 8 - pawns)
+        {
+            error = "FEN contains more promoted material than missing pawns allow";
+            return false;
+        }
+    }
+
+    constexpr std::uint64_t BACK_RANKS = 0xFF000000000000FFULL;
+    if (board.pieces(PieceType::PAWN).getBits() & BACK_RANKS)
+    {
+        error = "FEN contains a pawn on a promotion rank";
+        return false;
+    }
+
+    const Square white_king = board.kingSq(Color::WHITE);
+    const Square black_king = board.kingSq(Color::BLACK);
+    if (static_cast<bool>(chess::attacks::king(white_king) & chess::Bitboard::fromSquare(black_king)))
+    {
+        error = "FEN kings may not be adjacent";
+        return false;
+    }
+
+    const bool white_in_check = board.isAttacked(white_king, Color::BLACK);
+    const bool black_in_check = board.isAttacked(black_king, Color::WHITE);
+    if (white_in_check && black_in_check)
+    {
+        error = "FEN has both kings in check";
+        return false;
+    }
+    if ((board.sideToMove() == Color::WHITE && black_in_check) ||
+        (board.sideToMove() == Color::BLACK && white_in_check))
+    {
+        error = "FEN leaves the side not to move in check";
+        return false;
+    }
+
+    if (!board.chess960())
+    {
+        const auto rights = board.castlingRights();
+        for (const Color color : {Color::WHITE, Color::BLACK})
+        {
+            const Square king_home = Square(Square::SQ_E1).relative_square(color);
+            for (const auto side : {chess::Board::CastlingRights::Side::KING_SIDE,
+                                    chess::Board::CastlingRights::Side::QUEEN_SIDE})
+            {
+                if (!rights.has(color, side))
+                    continue;
+                const Square rook_home(rights.getRookFile(color, side), king_home.rank());
+                if (board.at(king_home) != Piece(PieceType::KING, color) ||
+                    board.at(rook_home) != Piece(PieceType::ROOK, color))
+                {
+                    error = "FEN castling rights do not match king and rook placement";
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 // UCI option handling.
 
 static void handle_setoption(const std::string &line,
@@ -334,7 +486,7 @@ static void handle_setoption(const std::string &line,
     if (name == "SearchDepth")
     {
         if (!value.empty())
-            config.search_depth = std::stoi(value);
+            config.search_depth = std::clamp(std::stoi(value), 1, 20);
     }
     else if (name == "EvalBackend")
     {
@@ -387,6 +539,8 @@ static void handle_setoption(const std::string &line,
                 if (!model_loaded_for_backend(config.eval_backend))
                     io.send("info string EvalBackend neural_halfkp_quant_accum selected but no HalfKP quantized NeuralModelPath is loaded");
             }
+            else
+                throw std::invalid_argument("unknown EvalBackend value");
         }
     }
     else if (name == "NeuralModelPath")
@@ -616,10 +770,7 @@ static void handle_setoption(const std::string &line,
     else if (name == "UseStockPST")
     {
         if (!value.empty())
-        {
-            const std::string v = to_lower(value);
-            config.eval.use_stock_pst = (v == "true" || v == "1");
-        }
+            config.eval.use_stock_pst = parse_bool_option(value);
     }
     else if (name == "EnableEndgameScaling")
     {
@@ -638,10 +789,7 @@ static void handle_setoption(const std::string &line,
     else if (name == "UseQuiescence")
     {
         if (!value.empty())
-        {
-            const std::string v = to_lower(value);
-            config.use_quiescence = (v == "true" || v == "1");
-        }
+            config.use_quiescence = parse_bool_option(value);
     }
 
     else if (name == "UseRazoring")
@@ -693,7 +841,7 @@ static void handle_setoption(const std::string &line,
         if (!value.empty())
         {
             int v = std::stoi(value);
-            v = std::max(-500, std::min(500, v));
+            v = std::max(-100, std::min(100, v));
             config.good_capture_see_threshold_cp = v;
         }
     }
@@ -702,7 +850,7 @@ static void handle_setoption(const std::string &line,
         if (!value.empty())
         {
             int v = std::stoi(value);
-            v = std::max(0, std::min(2000, v));
+            v = std::max(0, std::min(250, v));
             config.bad_capture_penalty_cp = v;
         }
     }
@@ -810,7 +958,7 @@ static void handle_setoption(const std::string &line,
         if (!value.empty())
         {
             int v = std::stoi(value);
-            v = std::max(0, std::min(8, v));
+            v = std::max(0, std::min(3, v));
             config.capture_history_ordering_mult = v;
         }
     }
@@ -839,29 +987,26 @@ static void handle_setoption(const std::string &line,
     {
         if (!value.empty())
         {
-            int mb = std::max(1, std::stoi(value));
-            config.hash_mb = mb;
+            int mb = std::clamp(std::stoi(value), 1, 4096);
             if (engine)
                 engine->resizeTT_MB(static_cast<std::size_t>(mb));
+            config.hash_mb = mb;
         }
     }
     else if (name == "MaxDepthTimed")
     {
         if (!value.empty())
-            config.max_depth_timed = std::max(1, std::stoi(value));
+            config.max_depth_timed = std::clamp(std::stoi(value), 1, 128);
     }
     else if (name == "MoveOverhead")
     {
         if (!value.empty())
-            config.move_overhead_ms = std::max(0, std::stoi(value));
+            config.move_overhead_ms = std::clamp(std::stoi(value), 0, 2000);
     }
     else if (name == "Ponder")
     {
         if (!value.empty())
-        {
-            const std::string v = to_lower(value);
-            config.ponder = (v == "true" || v == "1");
-        }
+            config.ponder = parse_bool_option(value);
     }
 
     if (engine)
@@ -1133,51 +1278,100 @@ static bool run_neural_accumulator_selftest(const EngineConfig &config, UciIO &i
     return test.failures == 0;
 }
 
-// Position parsing.
-
-static int handle_position(const std::string &line, chess::Board &board)
+// Position parsing. Parse into a temporary board so malformed FENs or illegal
+// move lists cannot leave the active game state partially modified.
+static bool handle_position(const std::string &line, chess::Board &board, std::string &error)
 {
     std::string rest = line.substr(std::string("position").size());
     rest = trim(rest);
 
     std::istringstream iss(rest);
-    int moves_applied = 0;
     std::string token;
-    iss >> token;
+    if (!(iss >> token))
+    {
+        error = "missing startpos or fen";
+        return false;
+    }
+
+    chess::Board candidate;
 
     if (token == "startpos")
     {
-        board = chess::Board();
+        candidate = chess::Board();
     }
     else if (token == "fen")
     {
         std::string f1, f2, f3, f4, f5, f6;
         if (!(iss >> f1 >> f2 >> f3 >> f4 >> f5 >> f6))
-            return moves_applied;
+        {
+            error = "FEN requires six fields";
+            return false;
+        }
+        if (!valid_fen_board_layout(f1))
+        {
+            error = "invalid FEN board layout";
+            return false;
+        }
+        if (!valid_fen_counter(f5, 0, 255) ||
+            !valid_fen_counter(f6, 1, std::numeric_limits<int>::max() / 2))
+        {
+            error = "invalid FEN move counters";
+            return false;
+        }
         const std::string fen = f1 + " " + f2 + " " + f3 + " " + f4 + " " + f5 + " " + f6;
-        board = chess::Board(fen);
+        if (!candidate.setFen(fen))
+        {
+            error = "invalid FEN";
+            return false;
+        }
+        if (!validate_position_board(candidate, error))
+            return false;
     }
     else
     {
-        return moves_applied;
+        error = "expected startpos or fen";
+        return false;
     }
 
     std::string token2;
     if (!(iss >> token2))
-        return moves_applied;
+    {
+        board = std::move(candidate);
+        return true;
+    }
     if (token2 != "moves")
-        return moves_applied;
+    {
+        error = "unexpected token after position: " + token2;
+        return false;
+    }
 
     std::string move_str;
     while (iss >> move_str)
     {
-        chess::Move m = chess::uci::uciToMove(board, move_str);
-        if (m == chess::Move::NO_MOVE)
-            break;
-        board.makeMove(m);
-        ++moves_applied;
+        chess::Move parsed = chess::Move::NO_MOVE;
+        try
+        {
+            parsed = chess::uci::uciToMove(candidate, move_str);
+        }
+        catch (const std::exception &)
+        {
+            error = "invalid move notation: " + move_str;
+            return false;
+        }
+
+        chess::Movelist legal_moves;
+        chess::movegen::legalmoves(legal_moves, candidate);
+        const auto legal = std::find(legal_moves.begin(), legal_moves.end(), parsed);
+        if (parsed == chess::Move::NO_MOVE || legal == legal_moves.end())
+        {
+            error = "illegal move: " + move_str;
+            return false;
+        }
+        candidate.makeMove(*legal);
     }
-    return moves_applied;
+
+    board = std::move(candidate);
+    return true;
 }
 
 static chess::Move pick_fallback_legal_move(const chess::Board &board)
@@ -1229,10 +1423,6 @@ struct SearchWorker
     fast_engine::SearchLimits last_go_ponder_limits{};
     bool have_go_ponder_limits = false;
 
-    // Predicted opponent move from last completed normal search (bestmove ponder ...)
-    chess::Move last_ponder_move = chess::Move::NO_MOVE;
-    bool have_last_ponder_move = false;
-
     void join_if_running()
     {
         if (th.joinable())
@@ -1250,19 +1440,6 @@ struct SearchWorker
         stop.store(true, std::memory_order_relaxed);
     }
 };
-
-static chess::Move compute_ponder_move_depth1(Engine &engine, const chess::Board &root, const chess::Move best)
-{
-    chess::Board tmp = root;
-    tmp.makeMove(best);
-
-    SearchResult pr{};
-    // Depth 1 is fast and generally enough to produce a plausible reply move.
-    engine.search_position(tmp, 1, pr, nullptr);
-    if (pr.has_best_move)
-        return pr.best_move;
-    return chess::Move::NO_MOVE;
-}
 
 static fast_engine::SearchLimits parse_go_limits(const std::string &line)
 {
@@ -1317,6 +1494,17 @@ static fast_engine::SearchLimits parse_go_limits(const std::string &line)
             if (iss >> mtg)
                 limits.movestogo = mtg;
         }
+        else if (token == "nodes")
+        {
+            std::string value;
+            if (iss >> value)
+            {
+                std::uint64_t nodes = 0;
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), nodes);
+                if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size())
+                    limits.node_limit = nodes;
+            }
+        }
         else if (token == "infinite")
         {
             limits.infinite = true;
@@ -1325,7 +1513,7 @@ static fast_engine::SearchLimits parse_go_limits(const std::string &line)
         {
             limits.ponder = true;
         }
-        // nodes, mate, searchmoves, etc. are ignored for now.
+        // mate and searchmoves are not implemented yet.
     }
 
     return limits;
@@ -1440,9 +1628,7 @@ static void start_search_async(SearchWorker &w,
                                const EngineConfig &config,
                                const chess::Board &board,
                                const fast_engine::SearchLimits &limits,
-                               bool pondering_mode,
-                               const chess::Move &ponder_move_to_apply,
-                               bool apply_ponder_move)
+                               bool pondering_mode)
 {
     // Stop any current search before replacing worker state.
     if (w.th.joinable())
@@ -1467,30 +1653,16 @@ static void start_search_async(SearchWorker &w,
         }
     }
 
+    // Per UCI, the preceding "position" command already includes the expected
+    // opponent move. Ponder exactly that supplied position; never guess or apply
+    // an additional move here.
     chess::Board search_board = board;
-    if (apply_ponder_move && ponder_move_to_apply != chess::Move::NO_MOVE)
-    {
-        // Apply only if legal in this position.
-        chess::Move legal = chess::Move::NO_MOVE;
-        chess::Movelist moves;
-        chess::movegen::legalmoves(moves, search_board);
-        for (const auto &m : moves)
-        {
-            if (m == ponder_move_to_apply)
-            {
-                legal = m;
-                break;
-            }
-        }
-        if (legal != chess::Move::NO_MOVE)
-        {
-            search_board.makeMove(legal);
-        }
-    }
 
     // Log time management summary at go time.
     const auto stm = search_board.sideToMove();
-    const fast_engine::TimeBudget tb = fast_engine::compute_time_budget(limits, stm, config);
+    const fast_engine::TimeBudget tb = (limits.ponder || limits.infinite)
+                                           ? fast_engine::TimeBudget{}
+                                           : fast_engine::compute_time_budget(limits, stm, config);
     {
         std::ostringstream tm;
         tm << "[TM] stm=" << (stm == chess::Color::WHITE ? 'w' : 'b')
@@ -1501,6 +1673,7 @@ static void start_search_async(SearchWorker &w,
            << " binc=" << limits.binc_ms
            << " movestogo=" << limits.movestogo
            << " movetime=" << limits.movetime_ms
+           << " nodes=" << limits.node_limit
            << " soft=" << (tb.enabled ? tb.soft_ms : 0)
            << " hard=" << (tb.enabled ? tb.hard_ms : 0)
            << " overhead=" << tb.overhead_ms
@@ -1567,17 +1740,8 @@ static void start_search_async(SearchWorker &w,
         }
 
         chess::Move ponder = chess::Move::NO_MOVE;
-        if (config.ponder)
-        {
-            ponder = compute_ponder_move_depth1(engine, search_board, best);
-        }
-
-        // Store ponder move for potential future "go ponder".
-        {
-            std::lock_guard<std::mutex> lk(w.state_m);
-            w.last_ponder_move = ponder;
-            w.have_last_ponder_move = (ponder != chess::Move::NO_MOVE);
-        }
+        if (config.ponder && result.has_ponder_move)
+            ponder = result.ponder_move;
 
         print_search_output(io, result, best, ponder, config.ponder); });
 }
@@ -1605,42 +1769,23 @@ static void handle_ponderhit(SearchWorker &w,
                              UciIO &io,
                              Engine &engine,
                              const EngineConfig &config,
-                             chess::Board &board)
+                             const chess::Board &board)
 {
     // Only meaningful if we are currently pondering.
     bool was_pondering = false;
     fast_engine::SearchLimits saved_limits{};
-    chess::Move ponder_move = chess::Move::NO_MOVE;
 
     {
         std::lock_guard<std::mutex> lk(w.state_m);
         was_pondering = w.pondering && w.th.joinable() && w.have_go_ponder_limits;
         if (was_pondering)
-        {
             saved_limits = w.last_go_ponder_limits;
-            ponder_move = w.have_last_ponder_move ? w.last_ponder_move : chess::Move::NO_MOVE;
-        }
     }
 
     if (!was_pondering)
         return;
     // Stop the current ponder search (no output).
     handle_stop(w, StopReason::PonderHit, /*suppress_output=*/true);
-
-    // Sync the main board by applying the ponder move if it is legal and not already applied.
-    if (ponder_move != chess::Move::NO_MOVE)
-    {
-        chess::Movelist moves;
-        chess::movegen::legalmoves(moves, board);
-        for (const auto &m : moves)
-        {
-            if (m == ponder_move)
-            {
-                board.makeMove(m);
-                break;
-            }
-        }
-    }
 
     // Convert to a normal timed search using the same limits.
     saved_limits.ponder = false;
@@ -1659,9 +1804,7 @@ static void handle_ponderhit(SearchWorker &w,
                        config,
                        board,
                        saved_limits,
-                       /*pondering_mode=*/false,
-                       chess::Move::NO_MOVE,
-                       /*apply_ponder_move=*/false);
+                       /*pondering_mode=*/false);
 }
 
 int main()
@@ -1774,6 +1917,7 @@ int main()
         }
         else if (line == "isready")
         {
+            (void)neural_backend_ready(config, io);
             if (config.syzygy_root_probe && !config.syzygy_path.empty() &&
                 !fast_engine::initialize_syzygy(config))
             {
@@ -1781,11 +1925,18 @@ int main()
             }
             io.send("readyok");
         }
-        else if (line.rfind("setoption", 0) == 0)
+        else if (is_uci_command(line, "setoption"))
         {
             // If a search is running, stop it first to avoid reconfiguring mid-search.
             handle_stop(worker, StopReason::Internal, /*suppress_output=*/true);
-            handle_setoption(line, config, engine, io);
+            try
+            {
+                handle_setoption(line, config, engine, io);
+            }
+            catch (const std::exception &e)
+            {
+                io.send("info string setoption rejected: " + std::string(e.what()));
+            }
         }
         else if (line == "ucinewgame")
         {
@@ -1801,18 +1952,20 @@ int main()
             // Clear evaluation caches to keep per-game behavior stable.
             fast_engine::clear_eval_cache();
         }
-        else if (line.rfind("position", 0) == 0)
+        else if (is_uci_command(line, "position"))
         {
             // Position updates typically arrive when not searching; stop if needed.
             handle_stop(worker, StopReason::Internal, /*suppress_output=*/true);
-            (void)handle_position(line, board);
+            std::string error;
+            if (!handle_position(line, board, error))
+                io.send("info string position rejected: " + error);
         }
         else if (line == "nnaccumtest")
         {
             handle_stop(worker, StopReason::Internal, /*suppress_output=*/true);
             (void)run_neural_accumulator_selftest(config, io);
         }
-        else if (line.rfind("go", 0) == 0)
+        else if (is_uci_command(line, "go"))
         {
             if (!neural_backend_ready(config, io))
             {
@@ -1833,35 +1986,16 @@ int main()
                 limits.ponder = false;
             }
 
-            // Go ponder only if the GUI enabled Ponder and we have a plausible ponder move.
+            // In ponder mode, search the position supplied by the GUI until stop/ponderhit.
             if (limits.ponder && config.ponder)
             {
-                chess::Move ponder_move = chess::Move::NO_MOVE;
-                {
-                    std::lock_guard<std::mutex> lk(worker.state_m);
-                    if (worker.have_last_ponder_move)
-                        ponder_move = worker.last_ponder_move;
-                }
-
-                // If we don't have a stored ponder move, we can still attempt a guess:
-                // pick the opponent's depth-1 best move and ponder after it.
-                if (ponder_move == chess::Move::NO_MOVE)
-                {
-                    SearchResult pr{};
-                    engine->search_position(board, 1, pr, nullptr);
-                    if (pr.has_best_move)
-                        ponder_move = pr.best_move;
-                }
-
                 start_search_async(worker,
                                    io,
                                    *engine,
                                    config,
                                    board,
                                    limits,
-                                   /*pondering_mode=*/true,
-                                   ponder_move,
-                                   /*apply_ponder_move=*/true);
+                                   /*pondering_mode=*/true);
             }
             else
             {
@@ -1871,9 +2005,7 @@ int main()
                                    config,
                                    board,
                                    limits,
-                                   /*pondering_mode=*/false,
-                                   chess::Move::NO_MOVE,
-                                   /*apply_ponder_move=*/false);
+                                   /*pondering_mode=*/false);
             }
         }
         else if (line == "stop")

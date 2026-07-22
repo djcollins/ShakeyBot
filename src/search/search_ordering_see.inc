@@ -35,7 +35,8 @@ static int score_move(const chess::Board &board,
                       const chess::Move &move,
                       const chess::Move *tt_move_ptr,
                       int ply,
-                      const EngineConfig &config)
+                      const EngineConfig &config,
+                      int cached_pawn_history_index = -1)
 {
     using namespace chess;
     int score = 0;
@@ -109,7 +110,9 @@ static int score_move(const chess::Board &board,
             const int cur_pt = pt_index(board.at(move.from()));
             const int cur_to = move.to().index();
             if (cur_pt >= 0 && cur_to >= 0 && cur_to < 64)
-                score += probe_pawn_history(board, stm, cur_pt, cur_to);
+                score += cached_pawn_history_index >= 0
+                             ? probe_pawn_history_at_index(cached_pawn_history_index, stm, cur_pt, cur_to)
+                             : probe_pawn_history(board, stm, cur_pt, cur_to);
         }
         // Piece-aware continuation history (Raw sum; dist==5 downweighted; dist>=3 scaled by MULTI_CONT_SCALE_PCT)
         if (continuation_history_active(config))
@@ -148,6 +151,43 @@ static int score_move(const chess::Board &board,
     }
     return score;
 }
+
+static int score_capture_move_with_see(const chess::Board &board,
+                                       const chess::Move &move,
+                                       const EngineConfig &config,
+                                       const int see,
+                                       const bool gives_check)
+{
+    using namespace chess;
+    int score = 0;
+    const int stm = stm_index(board);
+    Piece victim = board.at(move.to());
+    if (victim == Piece::NONE && move.typeOf() == Move::ENPASSANT)
+    {
+        const int to_idx = move.to().index();
+        const int victim_idx = board.sideToMove() == Color::WHITE ? to_idx - 8 : to_idx + 8;
+        if (0 <= victim_idx && victim_idx < 64)
+            victim = board.at(Square(victim_idx));
+    }
+    const Piece attacker = board.at(move.from());
+    if (victim != Piece::NONE && attacker != Piece::NONE)
+    {
+        const int v_idx = static_cast<int>(victim.type());
+        const int a_idx = static_cast<int>(attacker.type());
+        if (0 <= v_idx && v_idx < NUM_ORDER_PT && 0 <= a_idx && a_idx < NUM_ORDER_PT)
+        {
+            score += 200'000 + 200 * PIECE_ORDER_VALUE[v_idx] - PIECE_ORDER_VALUE[a_idx];
+            if (config.use_capture_history)
+                score += config.capture_history_ordering_mult *
+                         (capture_history[stm][a_idx][move.to().index()][v_idx] >> CAPTURE_HISTORY_SCORE_SHIFT_MAIN);
+        }
+    }
+    score += 16 * see;
+    if (!gives_check && config.bad_capture_penalty_cp > 0 &&
+        see < config.good_capture_see_threshold_cp)
+        score -= config.bad_capture_penalty_cp * 16;
+    return score;
+}
 // Order a Movelist in-place, best-first, using score_move.
 // Order a Movelist in-place using a stage split:
 //   1) TT move
@@ -179,11 +219,11 @@ static void order_moves(const chess::Board &board,
         return a.score > b.score;
     };
 
-    std::array<ScoredMove, constants::MAX_MOVES> tt{};
-    std::array<ScoredMove, constants::MAX_MOVES> promos{};
-    std::array<ScoredMove, constants::MAX_MOVES> good_caps{};
-    std::array<ScoredMove, constants::MAX_MOVES> quiets{};
-    std::array<ScoredMove, constants::MAX_MOVES> bad_caps{};
+    std::array<ScoredMove, constants::MAX_MOVES> tt;
+    std::array<ScoredMove, constants::MAX_MOVES> promos;
+    std::array<ScoredMove, constants::MAX_MOVES> good_caps;
+    std::array<ScoredMove, constants::MAX_MOVES> quiets;
+    std::array<ScoredMove, constants::MAX_MOVES> bad_caps;
     int tt_n = 0, pr_n = 0, gc_n = 0, q_n = 0, bc_n = 0;
 
     for (int i = 0; i < n; ++i)
@@ -208,18 +248,16 @@ static void order_moves(const chess::Board &board,
         if (is_cap)
         {
             // SEE good/bad split using EngineConfig thresholds. Checking captures are always "good".
-            const bool gives_check = (board.givesCheck(m) != CheckType::NO_CHECK);
-            bool good = gives_check;
-            if (!good)
-            {
-                const int see = see_cp(board, m);
-                good = (see >= config.good_capture_see_threshold_cp);
-            }
+            const int see = see_cp(board, m);
+            bool good = (see >= config.good_capture_see_threshold_cp);
+            const bool gives_check = !good && (board.givesCheck(m) != CheckType::NO_CHECK);
+            good = good || gives_check;
+            const int score = score_capture_move_with_see(board, m, config, see, gives_check);
 
             if (good)
-                good_caps[gc_n++] = ScoredMove{m, score_move(board, m, nullptr, ply, config)};
+                good_caps[gc_n++] = ScoredMove{m, score};
             else
-                bad_caps[bc_n++] = ScoredMove{m, score_move(board, m, nullptr, ply, config)};
+                bad_caps[bc_n++] = ScoredMove{m, score};
             continue;
         }
 

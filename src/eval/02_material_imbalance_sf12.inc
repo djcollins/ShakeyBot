@@ -106,8 +106,10 @@ static inline std::uint64_t material_key(const Board &board) noexcept
     k = nib(k, 8, br);
     k = nib(k, 9, bq);
 
-    // Avoid 0 as a sentinel (also diffuses extremely low-material cases slightly).
-    return k | 1ULL;
+    // Reserve 0 as the empty-entry sentinel without merging real material keys.
+    // Bitwise OR would collapse signatures whose white-pawn counts differ only
+    // in the low bit (for example six and seven pawns).
+    return k + 1ULL;
 }
 
 struct MaterialEntry
@@ -153,8 +155,22 @@ public:
                 return b.e[i];
         }
 
-        const int victim = static_cast<int>((key >> 1) & (MATERIAL_CACHE_CLUSTER - 1));
-        MaterialEntry &m = b.e[victim];
+        MaterialEntry *victim = nullptr;
+        for (int i = 0; i < MATERIAL_CACHE_CLUSTER; ++i)
+        {
+            if (b.e[i].key == 0ULL)
+            {
+                victim = &b.e[i];
+                break;
+            }
+        }
+        if (!victim)
+        {
+            constexpr int BUCKET_INDEX_BITS = 16;
+            const int index = static_cast<int>((key >> BUCKET_INDEX_BITS) & (MATERIAL_CACHE_CLUSTER - 1));
+            victim = &b.e[index];
+        }
+        MaterialEntry &m = *victim;
         m = compute_entry(board, key);
         return m;
     }

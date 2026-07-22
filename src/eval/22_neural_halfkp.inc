@@ -1113,7 +1113,7 @@ static inline void neural_halfkp_quant_accumulator_add_feature(NeuralAccumulator
     const NeuralHalfkpQuantModel &model = neural_halfkp_quant_model();
     const int hidden_size = model.hidden_size;
     const std::int16_t *const row = model.w1.data() + static_cast<std::size_t>(feature) * hidden_size;
-    std::int32_t *const dst = accum.halfkp_quant_pre_activation[perspective].data();
+    std::int32_t *const dst = accum.storage.halfkp_quant_pre_activation[perspective].data();
     if (sign > 0)
         neural_quant_add_i16_row_to_i32(dst, row, hidden_size);
     else
@@ -1173,7 +1173,7 @@ static inline void refresh_neural_halfkp_quant_accumulator_perspective_impl(cons
                                                                            int perspective) noexcept
 {
     const NeuralHalfkpQuantModel &model = neural_halfkp_quant_model();
-    std::memcpy(accum.halfkp_quant_pre_activation[perspective].data(),
+    std::memcpy(accum.storage.halfkp_quant_pre_activation[perspective].data(),
                 model.b1.data(),
                 static_cast<std::size_t>(model.hidden_size) * sizeof(std::int32_t));
 
@@ -1192,7 +1192,7 @@ static inline Score evaluate_neural_halfkp_quant_accumulator_white_pov(const Boa
 
     return halfkp_quant_output_to_cp(
         model,
-        halfkp_quant_output_from_hidden(model, accum.halfkp_quant_pre_activation));
+        halfkp_quant_output_from_hidden(model, accum.storage.halfkp_quant_pre_activation));
 }
 
 static inline void refresh_neural_halfkp_quant_accumulator_impl(const Board &board,
@@ -1219,7 +1219,7 @@ static inline void refresh_neural_halfkp_quant_accumulator_impl(const Board &boa
     const HalfkpFeatures features = encode_halfkp_features(board);
     for (int perspective = 0; perspective < HALFKP_PERSPECTIVES; ++perspective)
     {
-        std::memcpy(accum.halfkp_quant_pre_activation[perspective].data(),
+        std::memcpy(accum.storage.halfkp_quant_pre_activation[perspective].data(),
                     model.b1.data(),
                     static_cast<std::size_t>(model.hidden_size) * sizeof(std::int32_t));
         for (int i = 0; i < features.count[perspective]; ++i)
@@ -1243,8 +1243,8 @@ static inline void copy_neural_halfkp_quant_accumulator_impl(const NeuralAccumul
     child.valid = parent.valid;
     for (int p = 0; p < HALFKP_PERSPECTIVES; ++p)
     {
-        std::memcpy(child.halfkp_quant_pre_activation[p].data(),
-                    parent.halfkp_quant_pre_activation[p].data(),
+        std::memcpy(child.storage.halfkp_quant_pre_activation[p].data(),
+                    parent.storage.halfkp_quant_pre_activation[p].data(),
                     static_cast<std::size_t>(hidden) * sizeof(std::int32_t));
     }
 }
@@ -1335,6 +1335,88 @@ static inline bool update_neural_halfkp_quant_accumulator_for_move_impl(const Ne
     }
 
     child.hidden_size = model.hidden_size;
+    child.quantized = true;
+    child.halfkp = true;
+    child.valid = true;
+    if (stats)
+        ++stats->delta_updates;
+    return true;
+}
+
+static inline bool materialize_neural_halfkp_quant_accumulator_for_move_impl(const NeuralAccumulator &parent,
+                                                                             const Board &child_board,
+                                                                             const chess::Move &move,
+                                                                             chess::Piece moving,
+                                                                             chess::Piece captured,
+                                                                             chess::Piece castling_rook,
+                                                                             NeuralAccumulator &child,
+                                                                             NeuralAccumulatorStats *stats)
+{
+    const NeuralHalfkpQuantModel &model = neural_halfkp_quant_model();
+    if (!model.loaded || !parent.valid || !parent.quantized || !parent.halfkp ||
+        parent.hidden_size != model.hidden_size || moving == chess::Piece::NONE)
+    {
+        child = NeuralAccumulator{};
+        return false;
+    }
+
+    copy_neural_halfkp_quant_accumulator_impl(parent, child);
+    child.board_hash = 0ULL;
+
+    const chess::Color us = moving.color();
+    const int moving_perspective = us == Color::WHITE ? 0 : 1;
+
+    switch (move.typeOf())
+    {
+    case chess::Move::CASTLING:
+    {
+        if (castling_rook == chess::Piece::NONE)
+        {
+            child = NeuralAccumulator{};
+            return false;
+        }
+        const bool king_side = move.to() > move.from();
+        const Square rook_to = Square::castling_rook_square(king_side, us);
+        refresh_neural_halfkp_quant_accumulator_perspective_impl(child_board, child, moving_perspective);
+
+        const int other_perspective = moving_perspective ^ 1;
+        neural_halfkp_quant_accumulator_add_piece_for_perspective(
+            child, child_board, other_perspective, castling_rook, move.to(), -1);
+        neural_halfkp_quant_accumulator_add_piece_for_perspective(
+            child, child_board, other_perspective, castling_rook, rook_to, 1);
+        break;
+    }
+    case chess::Move::PROMOTION:
+        neural_halfkp_quant_accumulator_add_piece(child, child_board, captured, move.to(), -1);
+        neural_halfkp_quant_accumulator_add_piece(child, child_board, moving, move.from(), -1);
+        neural_halfkp_quant_accumulator_add_piece(
+            child, child_board, chess::Piece(move.promotionType(), us), move.to(), 1);
+        break;
+    case chess::Move::ENPASSANT:
+        neural_halfkp_quant_accumulator_add_piece(child, child_board, moving, move.from(), -1);
+        neural_halfkp_quant_accumulator_add_piece(child, child_board, moving, move.to(), 1);
+        neural_halfkp_quant_accumulator_add_piece(
+            child, child_board, captured, move.to().ep_square(), -1);
+        break;
+    default:
+        if (moving.type() == chess::PieceType::KING)
+        {
+            refresh_neural_halfkp_quant_accumulator_perspective_impl(child_board, child, moving_perspective);
+            const int other_perspective = moving_perspective ^ 1;
+            neural_halfkp_quant_accumulator_add_piece_for_perspective(
+                child, child_board, other_perspective, captured, move.to(), -1);
+        }
+        else
+        {
+            neural_halfkp_quant_accumulator_add_piece(child, child_board, captured, move.to(), -1);
+            neural_halfkp_quant_accumulator_add_piece(child, child_board, moving, move.from(), -1);
+            neural_halfkp_quant_accumulator_add_piece(child, child_board, moving, move.to(), 1);
+        }
+        break;
+    }
+
+    child.hidden_size = model.hidden_size;
+    child.board_hash = child_board.hash();
     child.quantized = true;
     child.halfkp = true;
     child.valid = true;

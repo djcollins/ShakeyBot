@@ -8,20 +8,14 @@
 namespace fast_engine
 {
 
-    static std::size_t next_pow2(std::size_t x)
+    static std::size_t floor_pow2(std::size_t x)
     {
         if (x <= 1)
             return 1;
-        --x;
-        x |= x >> 1;
-        x |= x >> 2;
-        x |= x >> 4;
-        x |= x >> 8;
-        x |= x >> 16;
-#if SIZE_MAX > 0xFFFFFFFFu
-        x |= x >> 32;
-#endif
-        return x + 1;
+        std::size_t result = 1;
+        while (result <= x / 2)
+            result <<= 1;
+        return result;
     }
 
     void TranspositionTable::resize(std::size_t maxEntries)
@@ -33,7 +27,9 @@ namespace fast_engine
         if (buckets < 1)
             buckets = 1;
 
-        buckets = next_pow2(buckets);
+        // Keep the advertised entry limit as a ceiling, not a value that may
+        // be rounded up to almost twice the requested memory.
+        buckets = floor_pow2(buckets);
 
         table_.assign(buckets, Bucket{});
         mask_ = buckets - 1;
@@ -56,7 +52,7 @@ namespace fast_engine
             buckets = 1;
 
         // Keep power-of-two for fast mask indexing
-        buckets = next_pow2(buckets);
+        buckets = floor_pow2(buckets);
 
         return buckets * static_cast<std::size_t>(CLUSTER_SIZE);
     }
@@ -70,7 +66,7 @@ namespace fast_engine
         if (buckets < 1)
             buckets = 1;
 
-        buckets = next_pow2(buckets);
+        buckets = floor_pow2(buckets);
 
         const std::size_t bytes = buckets * sizeof(Bucket);
         return bytes / (1024ULL * 1024ULL);

@@ -20,7 +20,6 @@ static inline int count_legal_moves_up_to(const chess::Board &board, const int l
 
     chess::Movelist captures;
     chess::movegen::legalmoves<chess::movegen::MoveGenType::CAPTURE>(captures, board);
-
     int count = static_cast<int>(captures.size());
     if (count >= limit)
         return limit;
@@ -28,7 +27,6 @@ static inline int count_legal_moves_up_to(const chess::Board &board, const int l
     chess::Movelist quiets;
     chess::movegen::legalmoves<chess::movegen::MoveGenType::QUIET>(quiets, board);
     count += static_cast<int>(quiets.size());
-
     return std::min(count, limit);
 }
 
@@ -36,42 +34,64 @@ struct MovePicker
 {
     static constexpr int NO_SEE_SCORE = std::numeric_limits<int>::min();
 
+    struct MoveRecord
+    {
+        chess::Move move;
+        int score;
+        int see_score;
+    };
+    using MoveStorage = std::array<MoveRecord, chess::constants::MAX_MOVES>;
+
     struct StageList
     {
-        std::array<chess::Move, chess::constants::MAX_MOVES> moves{};
-        std::array<int, chess::constants::MAX_MOVES> scores{};
-        std::array<int, chess::constants::MAX_MOVES> see_scores{};
+        MoveStorage *storage = nullptr;
+        int *storage_count = nullptr;
+        std::array<std::uint16_t, chess::constants::MAX_MOVES> slots;
         int count = 0;
         int idx = 0;
         bool scored = false;
         bool preset = false;
+
+        StageList() = default;
+        StageList(MoveStorage &storage_, int &storage_count_) noexcept
+            : storage(&storage_), storage_count(&storage_count_)
+        {
+        }
+
+        inline MoveRecord &record(const int logical_index) noexcept
+        {
+            return (*storage)[slots[logical_index]];
+        }
+
         inline void add(const chess::Move m) noexcept
         {
-            if (count < static_cast<int>(moves.size()))
+            if (count < static_cast<int>(slots.size()) &&
+                *storage_count < static_cast<int>(storage->size()))
             {
-                moves[count++] = m;
-                see_scores[count - 1] = NO_SEE_SCORE;
+                const int slot = (*storage_count)++;
+                (*storage)[slot] = MoveRecord{m, 0, NO_SEE_SCORE};
+                slots[count++] = static_cast<std::uint16_t>(slot);
             }
         }
         inline void add_scored(const chess::Move m, const int s) noexcept
         {
-            if (count < static_cast<int>(moves.size()))
+            if (count < static_cast<int>(slots.size()) &&
+                *storage_count < static_cast<int>(storage->size()))
             {
-                moves[count] = m;
-                scores[count] = s;
-                see_scores[count] = NO_SEE_SCORE;
-                ++count;
+                const int slot = (*storage_count)++;
+                (*storage)[slot] = MoveRecord{m, s, NO_SEE_SCORE};
+                slots[count++] = static_cast<std::uint16_t>(slot);
                 preset = true;
             }
         }
         inline void add_scored_with_see(const chess::Move m, const int s, const int see) noexcept
         {
-            if (count < static_cast<int>(moves.size()))
+            if (count < static_cast<int>(slots.size()) &&
+                *storage_count < static_cast<int>(storage->size()))
             {
-                moves[count] = m;
-                scores[count] = s;
-                see_scores[count] = see;
-                ++count;
+                const int slot = (*storage_count)++;
+                (*storage)[slot] = MoveRecord{m, s, see};
+                slots[count++] = static_cast<std::uint16_t>(slot);
                 preset = true;
             }
         }
@@ -88,35 +108,41 @@ struct MovePicker
             {
                 if (!preset)
                 {
+                    const bool quiet_bucket = count > 0 &&
+                                              record(0).move.typeOf() != chess::Move::PROMOTION;
+                    const int pawn_hist_idx = config.use_history_heuristic && quiet_bucket
+                                                  ? pawn_history_index(board)
+                                                  : -1;
                     for (int i = 0; i < count; ++i)
                     {
-                        scores[i] = score_move(board, moves[i], nullptr, ply, config);
-                        see_scores[i] = NO_SEE_SCORE;
+                        MoveRecord &item = record(i);
+                        item.score = score_move(board, item.move, nullptr, ply, config, pawn_hist_idx);
+                        item.see_score = NO_SEE_SCORE;
                     }
                 }
                 scored = true;
             }
             int best = idx;
-            int best_score = scores[idx];
+            int best_score = record(idx).score;
             for (int i = idx + 1; i < count; ++i)
             {
-                if (scores[i] > best_score)
+                const int candidate_score = record(i).score;
+                if (candidate_score > best_score)
                 {
                     best = i;
-                    best_score = scores[i];
+                    best_score = candidate_score;
                 }
             }
             if (best != idx)
-            {
-                std::swap(moves[idx], moves[best]);
-                std::swap(scores[idx], scores[best]);
-                std::swap(see_scores[idx], see_scores[best]);
-            }
+                std::swap(slots[idx], slots[best]);
+
+            const MoveRecord &selected = record(idx);
             if (see_out)
-                *see_out = see_scores[idx];
+                *see_out = selected.see_score;
             if (has_see_out)
-                *has_see_out = (see_scores[idx] != NO_SEE_SCORE);
-            out = moves[idx++];
+                *has_see_out = (selected.see_score != NO_SEE_SCORE);
+            out = selected.move;
+            ++idx;
             return true;
         }
     };
@@ -153,6 +179,8 @@ struct MovePicker
     bool quiet_stages_built = false;
     int capture_move_count = 0;
     int quiet_move_count = 0;
+    MoveStorage move_storage;
+    int move_storage_count = 0;
     StageList promos;
     StageList good_caps;
     KillerList killers;
@@ -176,30 +204,20 @@ struct MovePicker
     };
     Stage stage = ST_TT;
     explicit MovePicker(const chess::Board &b, const chess::Move *tt_move_ptr, chess::Move killer1_, chess::Move killer2_, int ply_, int depth_remaining_, const EngineConfig &cfg)
-        : board(b), config(cfg), ply(ply_), depth_remaining(depth_remaining_)
+        : board(b), config(cfg), ply(ply_), depth_remaining(depth_remaining_),
+          promos(move_storage, move_storage_count),
+          good_caps(move_storage, move_storage_count),
+          bad_caps(move_storage, move_storage_count),
+          quiets(move_storage, move_storage_count)
     {
         using namespace chess;
         (void)killer1_;
         (void)killer2_;
-        const int stm = stm_index(b);
         if (tt_move_ptr && *tt_move_ptr != Move::NO_MOVE)
         {
             tt_candidate = *tt_move_ptr;
             have_tt_candidate = true;
         }
-
-        // Countermove/refutation is a quiet response keyed by the previous move (from,to) and side-to-move.
-        Move cm_candidate = Move::NO_MOVE;
-        if (ply > 0)
-        {
-            const Move pm = search_stack[ply].move;
-            if (pm != Move::NO_MOVE && !search_stack[ply].prior_capture)
-                cm_candidate = counter_moves[stm][pm.from().index()][pm.to().index()];
-        }
-        bool have_cm = false;
-        Move cmm = Move::NO_MOVE;
-        counter = cmm;
-        have_counter = have_cm;
     }
     inline int piece_mask_for_move(const chess::Move &m) const noexcept
     {
@@ -269,13 +287,19 @@ struct MovePicker
                 continue;
             }
 
-            const bool gives_check = (board.givesCheck(m) != CheckType::NO_CHECK);
             int thr = config.good_capture_see_threshold_cp;
             if (thr == 0 && depth_remaining <= 2)
                 thr = 1;
 
             const int see = see_cp(board, m);
-            const bool good = gives_check || (see >= thr);
+            bool gives_check = false;
+            bool good = (see >= thr);
+            if (!good)
+            {
+                const CheckType computed = board.givesCheck(m);
+                gives_check = (computed != CheckType::NO_CHECK);
+                good = gives_check;
+            }
 
             int cap_score = 0;
             Piece victim = board.at(m.to());

@@ -5,6 +5,17 @@ inline bool hard_stop(SearchControl *control, SearchStats &stats)
 {
     if (!control)
         return false;
+    if (control->node_limit > 0)
+    {
+        const std::uint64_t remaining = control->nodes_before_search >= control->node_limit
+                                            ? 0
+                                            : control->node_limit - control->nodes_before_search;
+        if (stats.nodes >= remaining)
+        {
+            stats.stopped = true;
+            return true;
+        }
+    }
     if (control->external_stop &&
         control->external_stop->load(std::memory_order_relaxed))
     {
@@ -37,6 +48,14 @@ inline bool periodic_hard_stop(SearchControl *control, SearchStats &stats)
 {
     if (!control)
         return false;
+    if (control->node_limit > 0)
+    {
+        const std::uint64_t remaining = control->nodes_before_search >= control->node_limit
+                                            ? 0
+                                            : control->node_limit - control->nodes_before_search;
+        if (stats.nodes >= remaining)
+            return hard_stop(control, stats);
+    }
     if ((stats.nodes & TIME_CHECK_MASK) != 0ULL)
         return false;
     return hard_stop(control, stats);
@@ -48,9 +67,6 @@ constexpr int TWO_FOLD_REP_DEN = 4;
 // Small increases here can noticeably improve depth-per-second without a large tactical risk,
 // as long as they only apply to *late quiet non-checking moves*.
 constexpr Score FUTILITY_MARGIN_D1 = 55; // centipawns
-// Late move pruning (LMP): keep conservative at depth 2-3 only.
-[[maybe_unused]] constexpr int LMP_LIMIT_D2 = 10; // 10 stable baseline
-[[maybe_unused]] constexpr int LMP_LIMIT_D3 = 16; // 16 stable baseline
 // Move-count pruning (MCP): history-aware LMP for null-window late quiet moves.
 // limit = base + scale * depth^2 (depth measured in plies).
 constexpr int MCP_MAX_DEPTH = 10;  // 10
@@ -86,40 +102,6 @@ constexpr bool ENABLE_HISTORY_PRUNING = true;
 constexpr bool ENABLE_EXT_FUTILITY = true;
 // Move-count pruning (MCP): master feature toggle for MCP gates in search.
 constexpr bool ENABLE_MCP = true;
-// Biased draw score from side-to-move POV (contempt).
-// Static eval from side-to-move POV, WITHOUT game-over / draw detection.
-inline Score eval_stm_no_game_over(const chess::Board &board,
-                                   const EngineConfig &config)
-{
-    const Score white_pov = evaluate_white_pov_with_config(board, config);
-    return (board.sideToMove() == chess::Color::WHITE) ? white_pov : -white_pov;
-}
-inline Score draw_score_stm(const chess::Board &board,
-                            const EngineConfig &config)
-{
-    const Score stm_eval = eval_stm_no_game_over(board, config);
-    if (std::abs(stm_eval) < cfg_pawns_to_cp(config.draw_contempt_threshold))
-        return 0;
-    const Score contempt_cap = cfg_pawns_to_cp(config.draw_contempt_max);
-    const Score contempt = std::min<Score>(
-        static_cast<Score>(std::llround(static_cast<double>(std::abs(stm_eval)) * config.draw_contempt_scale)),
-        contempt_cap);
-    Score score = 0;
-    if (stm_eval > 0)
-        score = -contempt; // winning side dislikes draws
-    else if (stm_eval < 0)
-        score = +contempt; // losing side likes draws a bit
-    if (config.draw_noise > 0.0)
-    {
-        // Deterministic small noise derived from position hash; helps avoid repetition traps.
-        // For fully deterministic testing, keep draw_noise = 0.
-        const std::uint64_t x = (board.hash() ^ 0x9E3779B97F4A7C15ULL);
-        const int noise = static_cast<int>(x & 0xFFu) - 128; // [-128,127]
-        const Score noise_cp = cfg_pawns_to_cp(config.draw_noise);
-        score += static_cast<Score>((static_cast<std::int64_t>(noise_cp) * noise) / 128);
-    }
-    return score;
-}
 // Convert a search score at a given ply into a TT-storable score.
 inline Score to_tt_score(Score score, int ply)
 {
@@ -174,7 +156,6 @@ inline void clamp_mate_window(Score &alpha, Score &beta, int ply)
     beta = std::min(beta, static_cast<Score>(MATE_SCORE - ply));
 }
 constexpr int NUM_ORDER_PT = 6;
-constexpr int SEARCH_ALL_IDX = NUM_ORDER_PT;
 constexpr int PIECE_ORDER_VALUE[NUM_ORDER_PT] = {
     100,  // PAWN
     320,  // KNIGHT
@@ -206,32 +187,41 @@ struct ScopedExcludedMove
     }
 };
 static int history_heur[2][64][64];
-static int cont_history[2][64][64][64];
 static int capture_history[2][NUM_ORDER_PT][64][NUM_ORDER_PT];
 constexpr int PAWN_HISTORY_SIZE = 8192;
 static int pawn_history[2][PAWN_HISTORY_SIZE][NUM_ORDER_PT][64];
 struct SearchStackEntry
 {
-    struct AttackCache
-    {
-        chess::Bitboard by[2][NUM_ORDER_PT + 1] = {};
-        chess::Bitboard by2[2] = {};
-    };
     chess::Move move = chess::Move::NO_MOVE;
     int moved_pt = -1;
     int parent_move_count = 0;
+    int phase_units_remaining = 0;
     bool prior_capture = false;
     bool tt_hit = false;
     bool in_check = false;
     Score static_eval = 0;
-    std::uint64_t attack_cache_key = 0ULL;
-    bool attack_cache_ready = false;
-    AttackCache attack_cache{};
 };
 using SearchStack = std::array<SearchStackEntry, MAX_PLY + 1>;
 static SearchStack search_stack{};
 using NeuralAccumulatorStack = std::array<NeuralAccumulator, MAX_PLY + 1>;
 static NeuralAccumulatorStack neural_accumulator_stack{};
+struct PendingAccumulatorUpdate
+{
+    enum class Kind : std::uint8_t
+    {
+        None,
+        Move,
+        NullMove
+    };
+
+    Kind kind = Kind::None;
+    std::uint64_t parent_hash = 0ULL;
+    chess::Move move = chess::Move::NO_MOVE;
+    chess::Piece moving = chess::Piece::NONE;
+    chess::Piece captured = chess::Piece::NONE;
+    chess::Piece castling_rook = chess::Piece::NONE;
+};
+static std::array<PendingAccumulatorUpdate, MAX_PLY + 1> pending_accumulator_updates{};
 static chess::Move killer_moves[2][MAX_PLY + 1];
 static chess::Move counter_moves[2][64][64]; // [stm][prev_from][prev_to] -> quiet refutation move
                                              // [0]=primary, [1]=secondary (quiet beta-cutoff moves)
@@ -324,8 +314,6 @@ inline Score child_futility_margin(int depth, bool improving) noexcept
 }
 
 static int cont_history_pc[2][NUM_ORDER_PT][64][NUM_ORDER_PT][64]; // [stm][prevPt][prevTo][curPt][curTo]
-// Plain continuation table kept on disk for future experiments, but currently unplugged.
-constexpr bool ENABLE_PLAIN_CONT_HISTORY = false;
 // Correction history (centipawns): learned adjustment for static eval used by pruning gates.
 // Indexed by (side-to-move, pawn-key). Reset on ucinewgame for deterministic testing.
 constexpr int CORR_HIST_SIZE = 16384; // power of two
@@ -474,47 +462,21 @@ inline void update_pawn_history_entry(int &v, int delta) noexcept
 // These are intentionally board-independent: they operate on precomputed indices,
 // so future refutation/TT learning hooks can update continuation history without
 // relying on pieces still being present on the board squares.
-[[maybe_unused]] inline void update_continuation_no_board(int stm,
-                                                          int prev_pt, int prev_to,
-                                                          int cur_pt, int cur_from, int cur_to,
-                                                          int delta) noexcept
+inline void update_continuation_no_board(int stm,
+                                         int prev_pt, int prev_to,
+                                         int cur_pt, int cur_from, int cur_to,
+                                         int delta) noexcept
 {
     if (stm < 0 || stm > 1)
         return;
     if (prev_to < 0 || prev_to >= 64 || cur_from < 0 || cur_from >= 64 || cur_to < 0 || cur_to >= 64)
         return;
-    if constexpr (ENABLE_PLAIN_CONT_HISTORY)
-        update_cont_history_entry(cont_history[stm][prev_to][cur_from][cur_to], delta);
     if (0 <= prev_pt && prev_pt < NUM_ORDER_PT && 0 <= cur_pt && cur_pt < NUM_ORDER_PT)
         update_cont_history_entry(cont_history_pc[stm][prev_pt][prev_to][cur_pt][cur_to], delta);
 }
-[[maybe_unused]] inline bool capture_like_for_stack(const chess::Board &board, const chess::Move &m) noexcept
+inline bool capture_like_for_stack(const chess::Board &board, const chess::Move &m) noexcept
 {
     return board.isCapture(m) || (m.typeOf() == chess::Move::ENPASSANT);
-}
-[[maybe_unused]] inline int search_color_index(chess::Color c) noexcept
-{
-    return (c == chess::Color::WHITE) ? 0 : 1;
-}
-[[maybe_unused]] inline chess::Bitboard search_pawn_attacks_bb(chess::Color c, chess::Bitboard pawns) noexcept
-{
-    using namespace chess;
-    if (c == Color::WHITE)
-        return attacks::shift<Direction::NORTH_WEST>(pawns) | attacks::shift<Direction::NORTH_EAST>(pawns);
-    return attacks::shift<Direction::SOUTH_WEST>(pawns) | attacks::shift<Direction::SOUTH_EAST>(pawns);
-}
-[[maybe_unused]] inline chess::Bitboard search_pawn_double_attacks_bb(chess::Color c, chess::Bitboard pawns) noexcept
-{
-    using namespace chess;
-    if (c == Color::WHITE)
-    {
-        const Bitboard a = attacks::shift<Direction::NORTH_WEST>(pawns);
-        const Bitboard b = attacks::shift<Direction::NORTH_EAST>(pawns);
-        return a & b;
-    }
-    const Bitboard a = attacks::shift<Direction::SOUTH_WEST>(pawns);
-    const Bitboard b = attacks::shift<Direction::SOUTH_EAST>(pawns);
-    return a & b;
 }
 inline void clear_search_stack_entry(int ply) noexcept
 {
@@ -528,12 +490,15 @@ inline void clear_neural_accumulator_entry(int ply) noexcept
     if (ply < 0 || ply > MAX_PLY)
         return;
     neural_accumulator_stack[ply] = NeuralAccumulator{};
+    pending_accumulator_updates[ply] = PendingAccumulatorUpdate{};
 }
 
 inline void reset_neural_accumulator_stack() noexcept
 {
     for (NeuralAccumulator &accum : neural_accumulator_stack)
         accum = NeuralAccumulator{};
+    for (PendingAccumulatorUpdate &pending : pending_accumulator_updates)
+        pending = PendingAccumulatorUpdate{};
 }
 
 inline NeuralAccumulator *neural_accumulator_for_ply(int ply) noexcept
@@ -542,6 +507,22 @@ inline NeuralAccumulator *neural_accumulator_for_ply(int ply) noexcept
         return nullptr;
     return &neural_accumulator_stack[ply];
 }
+
+struct ScopedEvalCacheSearch
+{
+    const EngineConfig &config;
+
+    explicit ScopedEvalCacheSearch(const EngineConfig &cfg)
+        : config(cfg)
+    {
+        begin_eval_cache_search(config);
+    }
+
+    ~ScopedEvalCacheSearch()
+    {
+        end_eval_cache_search(config);
+    }
+};
 
 inline void ensure_neural_accumulator_for_ply(const chess::Board &board,
                                               const EngineConfig &config,
@@ -553,6 +534,36 @@ inline void ensure_neural_accumulator_for_ply(const chess::Board &board,
     NeuralAccumulator *accum = neural_accumulator_for_ply(ply);
     if (!accum)
         return;
+    PendingAccumulatorUpdate &pending = pending_accumulator_updates[ply];
+    if (config.eval_backend == EvalBackend::NeuralHalfkpQuantAccum &&
+        pending.kind != PendingAccumulatorUpdate::Kind::None)
+    {
+        bool ready = false;
+        if (ply > 0 && neural_accumulator_stack[ply - 1].valid &&
+            neural_accumulator_stack[ply - 1].board_hash == pending.parent_hash)
+        {
+            if (pending.kind == PendingAccumulatorUpdate::Kind::NullMove)
+            {
+                copy_neural_accumulator_for_config(neural_accumulator_stack[ply - 1], config, *accum);
+                accum->board_hash = board.hash();
+                ++stats.neural_accumulator.delta_updates;
+                ready = accum->valid;
+            }
+            else
+            {
+                ready = materialize_neural_halfkp_quant_accumulator_for_move(
+                    neural_accumulator_stack[ply - 1], board, pending.move,
+                    pending.moving, pending.captured, pending.castling_rook,
+                    *accum, &stats.neural_accumulator);
+            }
+        }
+        pending = PendingAccumulatorUpdate{};
+        if (ready)
+            return;
+        ++stats.neural_accumulator.invalid_fallbacks;
+        refresh_neural_accumulator_for_config(board, config, *accum, &stats.neural_accumulator);
+        return;
+    }
     if (!neural_accumulator_matches(board, config, *accum))
     {
         ++stats.neural_accumulator.invalid_fallbacks;
@@ -567,10 +578,18 @@ inline Score eval_stm_no_game_over_at_ply(const chess::Board &board,
 {
     Score white_pov = 0;
     if (neural_accumulator_backend_active(config))
-        white_pov = evaluate_white_pov_with_accumulator(board, config, neural_accumulator_for_ply(ply), &stats.neural_accumulator);
+    {
+        if (!probe_eval_cache(board, config, white_pov))
+        {
+            ensure_neural_accumulator_for_ply(board, config, ply, stats);
+            white_pov = evaluate_white_pov_with_accumulator(
+                board, config, neural_accumulator_for_ply(ply), &stats.neural_accumulator);
+        }
+    }
     else
         white_pov = evaluate_white_pov_with_config(board, config);
-    return (board.sideToMove() == chess::Color::WHITE) ? white_pov : -white_pov;
+    const Score stm = (board.sideToMove() == chess::Color::WHITE) ? white_pov : -white_pov;
+    return stm + tempo_bonus_for_phase_units(search_stack[ply].phase_units_remaining, config);
 }
 
 inline Score draw_score_stm_at_ply(const chess::Board &board,
@@ -606,25 +625,76 @@ inline void search_make_move(chess::Board &board,
                              SearchStats &stats,
                              const EngineConfig &config)
 {
+    if (0 <= ply && ply < MAX_PLY)
+    {
+        auto phase_weight = [](chess::PieceType pt) noexcept
+        {
+            if (pt == chess::PieceType::KNIGHT || pt == chess::PieceType::BISHOP)
+                return 1;
+            if (pt == chess::PieceType::ROOK)
+                return 2;
+            if (pt == chess::PieceType::QUEEN)
+                return 4;
+            return 0;
+        };
+
+        int child_phase_units = search_stack[ply].phase_units_remaining;
+        chess::Piece captured = chess::Piece::NONE;
+        if (move.typeOf() == chess::Move::ENPASSANT)
+            captured = board.at(move.to().ep_square());
+        else if (move.typeOf() != chess::Move::CASTLING)
+            captured = board.at(move.to());
+        if (captured != chess::Piece::NONE)
+            child_phase_units -= phase_weight(captured.type());
+        if (move.typeOf() == chess::Move::PROMOTION)
+            child_phase_units += phase_weight(move.promotionType());
+        search_stack[ply + 1].phase_units_remaining = std::max(0, child_phase_units);
+    }
+
     bool child_ready = false;
+    bool child_pending = false;
     if (neural_accumulator_backend_active(config) && 0 <= ply && ply < MAX_PLY)
     {
         ensure_neural_accumulator_for_ply(board, config, ply, stats);
-        child_ready = update_neural_accumulator_for_move(
-            neural_accumulator_stack[ply],
-            board,
-            move,
-            config,
-            neural_accumulator_stack[ply + 1],
-            &stats.neural_accumulator);
+        if (config.eval_backend == EvalBackend::NeuralHalfkpQuantAccum)
+        {
+            PendingAccumulatorUpdate pending{};
+            pending.kind = PendingAccumulatorUpdate::Kind::Move;
+            pending.parent_hash = board.hash();
+            pending.move = move;
+            pending.moving = board.at(move.from());
+            pending.captured = move.typeOf() == chess::Move::ENPASSANT
+                                   ? board.at(move.to().ep_square())
+                                   : board.at(move.to());
+            if (move.typeOf() == chess::Move::CASTLING)
+                pending.castling_rook = board.at(move.to());
+            child_pending = pending.moving != chess::Piece::NONE;
+            if (child_pending)
+                pending_accumulator_updates[ply + 1] = pending;
+        }
+        if (!child_pending)
+        {
+            child_ready = update_neural_accumulator_for_move(
+                neural_accumulator_stack[ply],
+                board,
+                move,
+                config,
+                neural_accumulator_stack[ply + 1],
+                &stats.neural_accumulator);
+        }
         if (!child_ready)
-            ++stats.neural_accumulator.invalid_fallbacks;
+        {
+            if (!child_pending)
+                ++stats.neural_accumulator.invalid_fallbacks;
+        }
     }
 
     board.makeMove(move);
 
     if (neural_accumulator_backend_active(config) && 0 <= ply && ply < MAX_PLY)
     {
+        if (child_pending)
+            return;
         if (child_ready && neural_accumulator_stack[ply + 1].valid)
             neural_accumulator_stack[ply + 1].board_hash = board.hash();
         else
@@ -647,17 +717,31 @@ inline void search_make_null_move(chess::Board &board,
                                   SearchStats &stats,
                                   const EngineConfig &config)
 {
+    if (0 <= ply && ply < MAX_PLY)
+        search_stack[ply + 1].phase_units_remaining = search_stack[ply].phase_units_remaining;
+
     if (neural_accumulator_backend_active(config) && 0 <= ply && ply < MAX_PLY)
     {
         ensure_neural_accumulator_for_ply(board, config, ply, stats);
-        copy_neural_accumulator_for_config(neural_accumulator_stack[ply], config, neural_accumulator_stack[ply + 1]);
-        neural_accumulator_stack[ply + 1].board_hash = 0ULL;
-        ++stats.neural_accumulator.delta_updates;
+        if (config.eval_backend == EvalBackend::NeuralHalfkpQuantAccum)
+        {
+            PendingAccumulatorUpdate pending{};
+            pending.kind = PendingAccumulatorUpdate::Kind::NullMove;
+            pending.parent_hash = board.hash();
+            pending_accumulator_updates[ply + 1] = pending;
+        }
+        else
+        {
+            copy_neural_accumulator_for_config(neural_accumulator_stack[ply], config, neural_accumulator_stack[ply + 1]);
+            neural_accumulator_stack[ply + 1].board_hash = 0ULL;
+            ++stats.neural_accumulator.delta_updates;
+        }
     }
 
     board.makeNullMove();
 
-    if (neural_accumulator_backend_active(config) && 0 <= ply && ply < MAX_PLY &&
+    if (config.eval_backend != EvalBackend::NeuralHalfkpQuantAccum &&
+        neural_accumulator_backend_active(config) && 0 <= ply && ply < MAX_PLY &&
         neural_accumulator_stack[ply + 1].valid)
     {
         neural_accumulator_stack[ply + 1].board_hash = board.hash();
@@ -684,100 +768,8 @@ inline void set_search_stack_entry(int ply,
     ss.prior_capture = capture_like_for_stack(board, move);
     ss.tt_hit = false;
     ss.in_check = false;
-    ss.attack_cache_key = 0ULL;
-    ss.attack_cache_ready = false;
 }
-[[maybe_unused]] inline void build_search_attack_cache(const chess::Board &board,
-                                                       SearchStackEntry::AttackCache &cache) noexcept
-{
-    using namespace chess;
-
-    for (Color c : {Color::WHITE, Color::BLACK})
-    {
-        const int ci = search_color_index(c);
-        const Bitboard pawns = board.pieces(PieceType::PAWN, c);
-        const Bitboard pawn_att = search_pawn_attacks_bb(c, pawns);
-
-        cache.by[ci][static_cast<int>(PieceType::PAWN)] = pawn_att;
-        cache.by[ci][SEARCH_ALL_IDX] = pawn_att;
-        cache.by2[ci] = search_pawn_double_attacks_bb(c, pawns);
-
-        const Bitboard kbb = board.pieces(PieceType::KING, c);
-        if (!kbb.empty())
-        {
-            const Square ksq(static_cast<std::uint8_t>(kbb.lsb()));
-            const Bitboard a = attacks::king(ksq);
-            cache.by2[ci] |= cache.by[ci][SEARCH_ALL_IDX] & a;
-            cache.by[ci][SEARCH_ALL_IDX] |= a;
-            cache.by[ci][static_cast<int>(PieceType::KING)] = a;
-        }
-
-        {
-            Bitboard bb = board.pieces(PieceType::KNIGHT, c);
-            while (bb)
-            {
-                const Square sq(static_cast<std::uint8_t>(bb.pop()));
-                const Bitboard a = attacks::knight(sq);
-                cache.by2[ci] |= cache.by[ci][SEARCH_ALL_IDX] & a;
-                cache.by[ci][SEARCH_ALL_IDX] |= a;
-                cache.by[ci][static_cast<int>(PieceType::KNIGHT)] |= a;
-            }
-        }
-
-        {
-            Bitboard bb = board.pieces(PieceType::BISHOP, c);
-            while (bb)
-            {
-                const Square sq(static_cast<std::uint8_t>(bb.pop()));
-                const Bitboard a = attacks::bishop(sq, board.occ());
-                cache.by2[ci] |= cache.by[ci][SEARCH_ALL_IDX] & a;
-                cache.by[ci][SEARCH_ALL_IDX] |= a;
-                cache.by[ci][static_cast<int>(PieceType::BISHOP)] |= a;
-            }
-        }
-
-        {
-            Bitboard bb = board.pieces(PieceType::ROOK, c);
-            while (bb)
-            {
-                const Square sq(static_cast<std::uint8_t>(bb.pop()));
-                const Bitboard a = attacks::rook(sq, board.occ());
-                cache.by2[ci] |= cache.by[ci][SEARCH_ALL_IDX] & a;
-                cache.by[ci][SEARCH_ALL_IDX] |= a;
-                cache.by[ci][static_cast<int>(PieceType::ROOK)] |= a;
-            }
-        }
-
-        {
-            Bitboard bb = board.pieces(PieceType::QUEEN, c);
-            while (bb)
-            {
-                const Square sq(static_cast<std::uint8_t>(bb.pop()));
-                const Bitboard a = attacks::queen(sq, board.occ());
-                cache.by2[ci] |= cache.by[ci][SEARCH_ALL_IDX] & a;
-                cache.by[ci][SEARCH_ALL_IDX] |= a;
-                cache.by[ci][static_cast<int>(PieceType::QUEEN)] |= a;
-            }
-        }
-    }
-}
-[[maybe_unused]] inline const SearchStackEntry::AttackCache &ensure_search_attack_cache(const chess::Board &board,
-                                                                                        int ply) noexcept
-{
-    if (ply < 0 || ply > MAX_PLY)
-        return search_stack[0].attack_cache;
-    SearchStackEntry &ss = search_stack[ply];
-    const std::uint64_t key = board.hash();
-    if (!ss.attack_cache_ready || ss.attack_cache_key != key)
-    {
-        ss.attack_cache = SearchStackEntry::AttackCache{};
-        build_search_attack_cache(board, ss.attack_cache);
-        ss.attack_cache_key = key;
-        ss.attack_cache_ready = true;
-    }
-    return ss.attack_cache;
-}
-[[maybe_unused]] inline bool capture_stage_for_stats(const chess::Board &board, const chess::Move &m) noexcept
+inline bool capture_stage_for_stats(const chess::Board &board, const chess::Move &m) noexcept
 {
     return board.isCapture(m) || (m.typeOf() == chess::Move::ENPASSANT) || (m.typeOf() == chess::Move::PROMOTION && m.promotionType() == chess::PieceType::QUEEN);
 }
@@ -845,6 +837,13 @@ inline int probe_pawn_history(const chess::Board &b, int stm, int piece_idx, int
         return 0;
     return pawn_history[stm][pawn_history_index(b)][piece_idx][to];
 }
+inline int probe_pawn_history_at_index(int pawn_idx, int stm, int piece_idx, int to) noexcept
+{
+    if (pawn_idx < 0 || pawn_idx >= PAWN_HISTORY_SIZE ||
+        stm < 0 || stm > 1 || piece_idx < 0 || piece_idx >= NUM_ORDER_PT || to < 0 || to >= 64)
+        return 0;
+    return pawn_history[stm][pawn_idx][piece_idx][to];
+}
 inline void update_pawn_history_no_board(const chess::Board &b,
                                          int stm,
                                          int piece_idx,
@@ -881,14 +880,6 @@ inline void corr_hist_update(const chess::Board &b, const EngineConfig &cfg, Sco
     const int newv = oldv + (target - oldv) / 8; // smooth / low-noise
     const int clamped = std::max(-200, std::min(200, newv));
     corr_hist[s][idx] = static_cast<std::int16_t>(clamped);
-}
-
-// Normalized corrected static evaluation (STM POV) used for all eval-based pruning gates.
-// This ensures futility/razoring/NMP/ProbCut/etc. all see the same (eval + correction history)
-// value and avoids subtle drift from duplicated computations.
-inline Score corrected_eval_stm(const chess::Board &b, const EngineConfig &cfg) noexcept
-{
-    return corrected_static_eval_from_raw(eval_stm_no_game_over(b, cfg), b, cfg);
 }
 
 inline void record_legal_movegen(SearchStats &stats, const chess::Movelist &moves) noexcept
