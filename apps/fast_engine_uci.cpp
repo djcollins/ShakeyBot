@@ -25,6 +25,7 @@
 #include "fast_engine/evaluation.hpp"
 #include "fast_engine/path_utils.hpp"
 #include "fast_engine/tablebase.hpp"
+#include "fast_engine/version.hpp"
 
 using fast_engine::Engine;
 using fast_engine::EngineConfig;
@@ -1837,7 +1838,7 @@ int main()
                 return b ? "true" : "false";
             };
 
-            io.send("id name ShakeyBot 1");
+            io.send(std::string("id name ") + fast_engine::ENGINE_NAME + " " + fast_engine::ENGINE_VERSION);
             io.send("id author Daniel Collins");
 
             io.send("option name SearchDepth type spin default " + std::to_string(config.search_depth) + " min 1 max 20");

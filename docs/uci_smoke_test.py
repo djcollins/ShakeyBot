@@ -72,7 +72,8 @@ def run(engine: Path, skip_neural: bool) -> None:
 
     try:
         session.send("uci")
-        session.read_until(lambda line: line == "uciok")
+        lines = session.read_until(lambda line: line == "uciok")
+        require("id name ShakeyBot 2.1.0" in lines, "unexpected or missing UCI engine identity")
         session.send("setoption name EvalBackend value hce")
         session.send("setoption name SyzygyProbeLimit value 0")
         session.send("isready")
