@@ -322,10 +322,10 @@ The engine has a backend switch at the public eval boundary:
   - HalfKP quantized accumulator model
   - current default backend in `EngineConfig`
 
-Default v2.0.0 config:
+Default v2.1.0 config:
 
 - backend: `neural_halfkp_quant_accum`
-- model: `models/halfkp_wp_h512_e15_500m_clip30_quant.txt`
+- model: `models/halfkp_wp_h512_e6_13b_clip30_quant.txt`
 - neural endgame fallback: disabled
 - neural pawn-only fallback: disabled
 - accumulator checker: disabled by default for speed
@@ -397,8 +397,9 @@ Current tablebase status:
 - root-only Syzygy probing is active through vendored Fathom when `SyzygyRootProbe=true`
 - default local path is the directory name `Zyzygy_EGTB_345`; runtime resolution walks upward from the process working directory and executable directory to find that folder
 - root probing filters legal root moves to the best tablebase WDL class and orders those moves by DTZ/progress, then normal search still chooses inside that filtered set
-- a post-v2.0.0 Syzygy/Fathom experiment was rolled back because root tablebase cutoffs could stop search too early and still allow poor practical conversion
-- future Syzygy work should use tablebases to filter/order and score eligible nodes, not blindly replace root search with the first safe tablebase move
+- the first post-v2.0.0 experiment, which returned immediately after a root hit, was rolled back because it stopped search too early and converted some winning endings poorly
+- the current v2.1.0 implementation replaced that failed design: tablebases constrain and order eligible root candidates but do not bypass normal search
+- interior-node WDL probing is not currently enabled
 
 Cache and search integration:
 
@@ -408,12 +409,14 @@ Cache and search integration:
 - neural backends feed static eval, qsearch stand-pat, and pruning decisions
 - a `go` command requiring a neural model but lacking a valid loaded model reports a UCI-visible error and avoids searching with uninitialized weights
 
-Recent neural training lessons:
+Current neural model and training lessons:
 
-- v2.0.0 release model is `halfkp_wp_h512_e15_500m_clip30_quant.txt`, a HalfKP white-POV `40960 -> 512 -> 1` quantized accumulator model trained from natural Lichess game positions.
-- Post-release local candidate `halfkp_wp_h512_e6_all_data_clip30_quant.txt` uses the same shape trained on about 3.7 billion natural positions and is currently the strongest local result.
+- v2.1.0 release model is `halfkp_wp_h512_e6_13b_clip30_quant.txt`, a HalfKP white-POV `40960 -> 512 -> 1` quantized accumulator model.
+- It was trained from about 3.7 billion natural Lichess-derived source positions expanded to approximately 13 billion training rows.
+- The previous v2.0.0 release model was `halfkp_wp_h512_e15_500m_clip30_quant.txt`.
 - Early local result: `HalfKP h512 3.7b e6` beat `HalfKP h512 500m e15` by `89 - 47 - 115`, score `0.584`, about `+58.7 +/- 31.7 Elo`.
 - Early local result: `HalfKP h512 3.7b e6` beat `Ceibo v1.0 2985` by `310 - 17 - 23`, score `0.919`, about `+420.9 +/- 60.5 Elo`.
+- Independent CCRL 40/15 testing lists ShakeyBot v2.1.0 at 3161 Elo, rank 217, with a `+26 / -26` interval after 394 games as of August 20, 2026.
 - Natural game-position data transferred much better to tournaments than hand-shaped/generated one-ply position clouds, even when synthetic validation MAE looked good.
 - More natural data improved tournament strength strongly; data distribution quality mattered more than adding hand-crafted endgame heuristics.
 - Keep future data experiments anchored to real game/search-position distributions; use targeted synthetic data only as a small diagnostic supplement.
@@ -541,8 +544,10 @@ Impact labels use this scale: `very bad`, `bad`, `neutral`, `good`, `great`.
 | Release cleanup pass | Cleaned comments, spacing, stale tuning notes, and unclear local names across root/docs/include/apps/src/search/eval without changing benchmark behavior. | neutral | kept | - |
 | Neural eval plumbing | Added eval backend selection, Simple768 stateless model loading/inference, neural UCI options, eval-cache backend signatures, and low-material HCE fallback for neural play. | great | kept | - |
 | Natural HalfKP training data | Replaced hand-shaped/generated training distributions with natural Lichess game-position data for the HalfKP h512 model. The resulting model became the new tournament champion by a large margin. | great | kept | - |
-| Syzygy/Fathom experiment | Tried 3-5 piece Syzygy probing after v2.0.0. The first approach let root TB hits short-circuit search too aggressively and still produced poor practical conversion in pawn endings. | bad | rolled_back | Future tablebase design |
-| All-data HalfKP h512 candidate | Trained the same HalfKP h512 shape on about 3.7 billion natural positions, producing `halfkp_wp_h512_e6_all_data_clip30_quant.txt`. Early local tournaments beat the 500m HalfKP champion by about `+58.7 Elo` and Ceibo v1.0 2985 by about `+420.9 Elo`. | great | local_candidate | - |
+| Syzygy/Fathom immediate-cutoff experiment | Tried 3-5 piece Syzygy probing after v2.0.0. The first approach let root TB hits short-circuit search too aggressively and still produced poor practical conversion in pawn endings. | bad | rolled_back | Syzygy root filter/order policy |
+| Syzygy root filter/order policy | Kept best-WDL root moves, ordered them using DTZ rank, and allowed normal search to choose among them. Released in v2.1.0. | neutral | kept | - |
+| All-data HalfKP h512 model | Trained the same HalfKP h512 shape on about 3.7 billion natural source positions expanded to approximately 13 billion rows. Released in v2.1.0 as `halfkp_wp_h512_e6_13b_clip30_quant.txt`; CCRL later rated the engine 3161 +/- 26 after 394 games. | great | kept | - |
+| Post-v2.1.0 throughput and UCI hardening | Optimized neural/search hot paths, enabled release LTO, hardened FEN/options/node-limit/ponder handling, fixed cache/TT/stop-propagation edge cases, and added automated UCI smoke tests. | neutral | kept | - |
 
 ## Update Log Interpretation
 

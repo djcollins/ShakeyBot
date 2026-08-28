@@ -2,15 +2,17 @@
 
 ShakeyBot is a UCI chess engine written in C++.
 
-ShakeyBot v2.0 uses a HalfKP NNUE-style neural evaluator by default, with a quantized accumulator backend for tournament play.
+The latest stable release is [ShakeyBot v2.1.0](https://github.com/djcollins/ShakeyBot/releases/tag/v2.1.0). It uses a HalfKP NNUE-style neural evaluator by default, with a quantized accumulator backend for tournament play.
 
 The default release model is:
 
 ```text
-models/halfkp_wp_h512_e15_500m_clip30_quant.txt
+models/halfkp_wp_h512_e6_13b_clip30_quant.txt
 ```
 
 That model is distributed in the GitHub Release package, not tracked directly in the source repository.
+
+Release assets are available for Windows x64 and Linux x64 in baseline, runtime-dispatch (`auto`), AVX2, and AVX512 variants. The `auto` build is the normal choice when host CPU capabilities are not known in advance.
 
 ## Project Layout
 
@@ -35,7 +37,7 @@ mingw32-make.exe
 Release build:
 
 ```powershell
-mingw32-make.exe MODE=release
+mingw32-make.exe MODE=release CPU=auto
 ```
 
 Release builds enable link-time optimization by default. Pass `LTO=0` to disable it.
@@ -55,12 +57,23 @@ make
 Release build:
 
 ```bash
-make MODE=release
+make MODE=release CPU=auto
 ```
 
 Output binary:
 
 - `build/bin/ShakeyBot`
+
+### CPU Targets
+
+Both platforms support the same release targets:
+
+```text
+CPU=baseline  Portable x86-64 build without AVX requirements
+CPU=auto      Runtime AVX2/AVX512 dispatch (default)
+CPU=avx2      AVX2-only build
+CPU=avx512    AVX512-only build
+```
 
 ### Clean
 
@@ -131,38 +144,40 @@ python docs/uci_smoke_test.py --engine build/bin/ShakeyBot.exe
 
 Pass `--skip-neural` when testing a source-only build without the release model.
 
-## Estimated Strength
+## Syzygy Tablebases
 
-ShakeyBot v2.0.0 is provisionally estimated around 3000 Elo based on a local match against Ceibo v1.0, which is listed around 2985 Elo.
+ShakeyBot v2.1.0 supports optional Syzygy 3-5 piece tablebases through Fathom. Tablebase files are supplied as a separate release asset because of their size.
 
-```text
-Scope    W-D-L        Score        Score %   Elo diff       95% CI
-Overall  651-266-202  784.0/1119   70.06%   +147.7         +128.9 to +166.5
-```
-
-This is a provisional local estimate, not an official rating-list result. Broader testing against more engines and time controls is still needed.
-
-### Post-Release Training Result
-
-After v2.0.0, a larger HalfKP model training run used the same `40960 -> 512 -> 1` shape but trained on about 3.7 billion natural Lichess-derived, Stockfish depth-0-labelled positions. The downloaded local model name was:
+By default, the engine looks for this directory beside or above the executable:
 
 ```text
-halfkp_wp_h512_e6_all_data_clip30_quant.txt
+Zyzygy_EGTB_345/
 ```
 
-Early local tournament results at `10 seconds / 50 moves + 1 second increment` were strong:
+The location and probe behavior can also be configured using `SyzygyPath`, `SyzygyProbeLimit`, and `SyzygyRootProbe`.
+
+## Rated Strength
+
+ShakeyBot v2.1.0 is independently listed on the [CCRL 40/15 rating list](https://computerchess.org.uk/4040/) with the following result as of August 20, 2026:
 
 ```text
-HalfKP h512 3.7b e6 vs HalfKP h512 500m e15:
-Score 89 - 47 - 115 [0.584], Elo +58.7 +/- 31.7, 251 games
-
-HalfKP h512 3.7b e6 vs Ceibo v1.0 2985:
-Score 310 - 17 - 23 [0.919], Elo +420.9 +/- 60.5, 350 games
+Rating: 3161 Elo
+Rank:   217
+Error:  +26 / -26 Elo
+Games:  394
+Score:  57.4%
 ```
 
-Treat this as a provisional development result until it is tested against a broader engine pool. The current release package still ships the 500m-position model listed above.
+Ratings and ranks change as CCRL adds games and recalibrates the list. The linked CCRL page is authoritative for the latest result.
+
+### Model History
+
+- v2.0.0 used `halfkp_wp_h512_e15_500m_clip30_quant.txt`, trained from roughly 500 million natural source positions.
+- v2.1.0 uses `halfkp_wp_h512_e6_13b_clip30_quant.txt`, retaining the HalfKP `40960 -> 512 -> 1` shape while training from about 3.7 billion natural Lichess-derived source positions expanded to approximately 13 billion training rows.
+- Natural game-position data transferred substantially better to tournament play than synthetic, hand-shaped position distributions.
 
 ## Notes
 
 - Search and evaluation are currently organized as thin orchestrators (`src/search.cpp`, `src/evaluation.cpp`) that include internal module fragments under `src/search/*.inc` and `src/eval/*.inc`.
 - Engine options are exposed via UCI `setoption` in `apps/fast_engine_uci.cpp`.
+- `main` contains post-v2.1.0 throughput and UCI-correctness hardening; tagged release behavior remains available under `v2.1.0`.
