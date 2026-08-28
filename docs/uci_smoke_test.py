@@ -74,10 +74,24 @@ def run(engine: Path, skip_neural: bool) -> None:
         session.send("uci")
         lines = session.read_until(lambda line: line == "uciok")
         require("id name ShakeyBot 2.1.0" in lines, "unexpected or missing UCI engine identity")
+        advertised_options = [line for line in lines if line.startswith("option name ")]
+        advertised_names = {
+            line.split("option name ", 1)[1].split(" type ", 1)[0]
+            for line in advertised_options
+        }
+        expected_names = {
+            "Hash", "Ponder", "MoveOverhead", "SearchDepth", "EvalBackend",
+            "NeuralModelPath", "SyzygyPath", "SyzygyProbeLimit", "SyzygyRootProbe",
+        }
+        require(advertised_names == expected_names,
+                f"unexpected advertised UCI options: {sorted(advertised_names)}")
         session.send("setoption name EvalBackend value hce")
         session.send("setoption name SyzygyProbeLimit value 0")
+        session.send("setoption name LMRBase value 150")
         session.send("isready")
-        session.read_until(lambda line: line == "readyok")
+        lines = session.read_until(lambda line: line == "readyok")
+        require(not any("setoption rejected:" in line for line in lines),
+                "advanced setoption compatibility failed")
         mark("handshake")
 
         session.send("setoption name SearchDepth value invalid")

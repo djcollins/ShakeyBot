@@ -134,6 +134,8 @@ stop
 quit
 ```
 
+The public UCI surface is intentionally limited to normal operational controls: hash size, pondering, move overhead, fallback search depth, evaluation backend/model selection, and Syzygy configuration. Internal evaluation and search-tuning handlers remain available for development and regression scripts but are not advertised to GUIs.
+
 ## Smoke Test
 
 After a release build, run the UCI, parser, node-limit, ponder, and accumulator checks with:

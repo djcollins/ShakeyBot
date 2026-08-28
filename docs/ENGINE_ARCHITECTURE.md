@@ -50,8 +50,9 @@ Responsibilities:
 
 Important note:
 
-- Many tuning knobs live in UCI already, especially around move ordering, history multipliers, LMR knobs, correction history, razoring, and eval scales.
-- Evaluation backend selection is also controlled here through `EvalBackend`, `NeuralModelPath`, and neural endgame-fallback options.
+- The advertised UCI surface is deliberately limited to nine operational controls so normal GUIs are not flooded with internal tuning parameters.
+- Existing advanced `setoption` handlers remain available for development and regression scripts, including move-ordering, history, LMR, correction-history, razoring, and evaluation-scale controls.
+- Evaluation backend selection is controlled through `EvalBackend` and `NeuralModelPath`.
 
 ## Engine Orchestration
 

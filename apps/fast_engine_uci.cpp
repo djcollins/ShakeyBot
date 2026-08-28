@@ -1829,10 +1829,6 @@ int main()
 
         if (line == "uci")
         {
-            auto to_cp = [](double x) -> int
-            {
-                return static_cast<int>(std::lround(x * 100.0));
-            };
             auto as_bool = [](bool b)
             {
                 return b ? "true" : "false";
@@ -1841,78 +1837,15 @@ int main()
             io.send(std::string("id name ") + fast_engine::ENGINE_NAME + " " + fast_engine::ENGINE_VERSION);
             io.send("id author Daniel Collins");
 
-            io.send("option name SearchDepth type spin default " + std::to_string(config.search_depth) + " min 1 max 20");
-            io.send("option name MaxDepthTimed type spin default " + std::to_string(config.max_depth_timed) + " min 1 max 128");
-            io.send("option name MoveOverhead type spin default " + std::to_string(config.move_overhead_ms) + " min 0 max 2000");
+            io.send("option name Hash type spin default " + std::to_string(std::lround(config.hash_mb)) + " min 1 max 4096");
             io.send("option name Ponder type check default " + std::string(as_bool(config.ponder)));
-
+            io.send("option name MoveOverhead type spin default " + std::to_string(config.move_overhead_ms) + " min 0 max 2000");
+            io.send("option name SearchDepth type spin default " + std::to_string(config.search_depth) + " min 1 max 20");
             io.send("option name EvalBackend type combo default " + std::string(eval_backend_uci_name(config.eval_backend)) + " var hce var neural_dummy var neural_simple var neural_accum var neural_quant var neural_quant_accum var neural_halfkp var neural_halfkp_quant var neural_halfkp_quant_accum");
             io.send("option name NeuralModelPath type string default " + config.neural_model_path);
-            io.send("option name NeuralEndgameFallback type check default " + std::string(as_bool(config.neural_endgame_fallback)));
-            io.send("option name NeuralEndgameMaterialLimit type spin default " + std::to_string(config.neural_endgame_material_limit) + " min 0 max 40");
-            io.send("option name NeuralPawnOnlyFallback type check default " + std::string(as_bool(config.neural_pawn_only_fallback)));
-            io.send("option name NeuralAccumulatorCheck type check default " + std::string(as_bool(config.neural_accumulator_check)));
             io.send("option name SyzygyPath type string default " + config.syzygy_path);
             io.send("option name SyzygyProbeLimit type spin default " + std::to_string(config.syzygy_probe_limit) + " min 0 max 7");
             io.send("option name SyzygyRootProbe type check default " + std::string(as_bool(config.syzygy_root_probe)));
-
-            // Evaluation scales are exposed as x100 integer multipliers.
-            io.send("option name MaterialScale type spin default " + std::to_string(to_cp(config.eval.material)) + " min 0 max 300");
-            io.send("option name ImbalanceScale type spin default " + std::to_string(to_cp(config.eval.imbalance)) + " min 0 max 300");
-
-            io.send("option name KingCrowdingScale type spin default " + std::to_string(to_cp(config.eval.king_crowding)) + " min 0 max 300");
-            io.send("option name MobilityScale type spin default " + std::to_string(to_cp(config.eval.mobility)) + " min 0 max 300");
-            io.send("option name XRayScale type spin default " + std::to_string(to_cp(config.eval.xray_pins)) + " min 0 max 300");
-
-            io.send("option name SpaceScale type spin default " + std::to_string(to_cp(config.eval.space)) + " min 0 max 300");
-            io.send("option name OutpostScale type spin default " + std::to_string(to_cp(config.eval.outposts)) + " min 0 max 300");
-            io.send("option name ClosednessScale type spin default " + std::to_string(to_cp(config.eval.closedness)) + " min 0 max 300");
-
-            io.send("option name PawnStructureScale type spin default " + std::to_string(to_cp(config.eval.pawn_structure)) + " min 0 max 300");
-            io.send("option name PassedPawnScale type spin default " + std::to_string(to_cp(config.eval.passed_pawns)) + " min 0 max 300");
-            io.send("option name ComplexityScale type spin default " + std::to_string(to_cp(config.eval.complexity)) + " min 0 max 300");
-
-            io.send("option name RookActivityScale type spin default " + std::to_string(to_cp(config.eval.rook_activity)) + " min 0 max 300");
-            io.send("option name KingSafetyScale type spin default " + std::to_string(to_cp(config.eval.king_safety)) + " min 0 max 300");
-            io.send("option name BishopPairScale type spin default " + std::to_string(to_cp(config.eval.bishop_pair_bad_bishop)) + " min 0 max 300");
-
-            io.send("option name PSTScale type spin default " + std::to_string(to_cp(config.eval.pst)) + " min 0 max 300");
-            io.send("option name UseStockPST type check default " + std::string(as_bool(config.eval.use_stock_pst)));
-
-            io.send("option name ThreatTerm type spin default " + std::to_string(to_cp(config.eval.threats)) + " min 0 max 300");
-            io.send("option name QueenVulnerabilityScale type spin default " + std::to_string(to_cp(config.eval.queen_vulnerability)) + " min 0 max 300");
-
-            io.send("option name TempoBonus type spin default " + std::to_string(config.tempo_bonus_cp) + " min 0 max 50");
-            io.send("option name EnableEndgameScaling type check default " + std::string(as_bool(config.enable_endgame_scaling)));
-
-            io.send("option name Hash type spin default " + std::to_string(std::lround(config.hash_mb)) + " min 1 max 4096");
-            io.send("option name UseQuiescence type check default " + std::string(as_bool(config.use_quiescence)));
-            io.send("option name UseRazoring type check default " + std::string(as_bool(config.use_razoring)));
-            io.send("option name RazorMarginD2 type spin default " + std::to_string(config.razor_margin_d2) + " min 0 max 3000");
-            io.send("option name RazorMarginD3 type spin default " + std::to_string(config.razor_margin_d3) + " min 0 max 5000");
-
-            // Search feature toggles.
-            io.send("option name UseHistoryHeuristic type check default " + std::string(as_bool(config.use_history_heuristic)));
-            io.send("option name UseCaptureHistory type check default " + std::string(as_bool(config.use_capture_history)));
-            io.send("option name UseContinuationHistory type check default " + std::string(as_bool(config.use_continuation_history)));
-            io.send("option name UseProbCut type check default " + std::string(as_bool(config.use_probcut)));
-            io.send("option name GoodCaptureSEEThreshold type spin default " + std::to_string(config.good_capture_see_threshold_cp) + " min -100 max 100");
-            io.send("option name BadCapturePenalty type spin default " + std::to_string(config.bad_capture_penalty_cp) + " min 0 max 250");
-            io.send("option name HistoryBonusMult type spin default " + std::to_string(static_cast<int>(std::llround(config.history_ordering_mult * 100.0))) + " min 0 max 300");
-            io.send("option name ContinuationBonusMult type spin default " + std::to_string(static_cast<int>(std::llround(config.continuation_ordering_mult * 100.0))) + " min 0 max 300");
-            io.send("option name HistoryCutoffBonus type spin default " + std::to_string(static_cast<int>(std::llround(config.history_cutoff_bonus_mult * 100.0))) + " min 0 max 300");
-            io.send("option name HistoryNegUpdate type spin default " + std::to_string(static_cast<int>(std::llround(config.history_neg_update_mult * 100.0))) + " min 0 max 300");
-            io.send("option name ContCutoffBonus type spin default " + std::to_string(static_cast<int>(std::llround(config.cont_cutoff_bonus_mult * 100.0))) + " min 0 max 300");
-            io.send("option name ContNegUpdate type spin default " + std::to_string(static_cast<int>(std::llround(config.cont_neg_update_mult * 100.0))) + " min 0 max 300");
-            io.send("option name LMRHistoryRelief type spin default " + std::to_string(static_cast<int>(std::llround(config.lmr_history_relief_mult * 100.0))) + " min 0 max 300");
-            io.send("option name LMRHistoryPenalty type spin default " + std::to_string(static_cast<int>(std::llround(config.lmr_history_penalty_mult * 100.0))) + " min 0 max 300");
-            io.send("option name LMRBase type spin default " + std::to_string(static_cast<int>(std::llround(config.lmr_base_mult * 100.0))) + " min 0 max 300");
-            io.send("option name LMRSlope type spin default " + std::to_string(static_cast<int>(std::llround(config.lmr_slope_mult * 100.0))) + " min 0 max 300");
-            io.send("option name CaptureHistoryMult type spin default " + std::to_string(config.capture_history_ordering_mult) + " min 0 max 3");
-            io.send("option name UseNullMovePruning type check default " + std::string(as_bool(config.use_null_move_pruning)));
-            io.send("option name UseMoveCountPruning type check default " + std::string(as_bool(config.use_move_count_pruning)));
-            io.send("option name UseCorrectionHistory type check default " + std::string(as_bool(config.use_correction_history)));
-            io.send("option name CorrectionHistoryScale type spin default " + std::to_string(static_cast<int>(std::lround(config.correction_history_scale * 100.0))) + " min 0 max 200");
 
             io.send("uciok");
         }
