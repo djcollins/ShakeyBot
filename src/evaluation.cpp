@@ -349,6 +349,7 @@ namespace fast_engine
             return total;
         }
 
+        template <bool Squared = false>
         SHAKEYBOT_AVX2_TARGET static inline std::int64_t neural_dot_clamped_i32_i16_avx2(
             const std::int32_t *input,
             const std::int16_t *weights,
@@ -363,6 +364,8 @@ namespace fast_engine
             {
                 __m256i activations = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(input + i));
                 activations = _mm256_min_epi32(_mm256_max_epi32(activations, zero), max_activation);
+                if constexpr (Squared)
+                    activations = _mm256_mullo_epi32(activations, activations);
                 const __m128i packed_weights =
                     _mm_loadu_si128(reinterpret_cast<const __m128i *>(weights + i));
                 const __m256i expanded_weights = _mm256_cvtepi16_epi32(packed_weights);
@@ -380,7 +383,8 @@ namespace fast_engine
             for (; i < count; ++i)
             {
                 const std::int32_t activation = std::clamp(input[i], 0, max_value);
-                total += static_cast<std::int64_t>(activation) * static_cast<std::int64_t>(weights[i]);
+                const auto value = Squared ? activation * activation : activation;
+                total += static_cast<std::int64_t>(value) * weights[i];
             }
             return total;
         }

@@ -68,6 +68,59 @@ bash training/wsl.sh train verify --run-dir out/e1
 python training/halfkp_train.py quantize --input out/e1/halfkp_model.txt --output out/e1/halfkp_quant.txt
 ```
 
+## B1 · Squared clipped ReLU on top of E1
+
+B1 starts from the same random seed as E1 and trains from step zero.
+It keeps the shared piece-square table, H512, White POV and direct scalar head.
+Only the activation changes. Both perspectives use `clamp(x, 0, 1)²` after
+summing the bias and all feature rows. The accumulators remain additive.
+
+From the project root, compare one corrected depth-4 archive against a
+completed E1 run. These PowerShell commands assume the paths shown.
+
+```powershell
+$b1 = @('--archive', '../ShakeyBotData/output/lichess-depth4/archives/lichess-d4-00001.7z',
+        '--run-dir', 'out/b1-1b-d4', '--factorisation', 'psqt-v1',
+        '--activation', 'screlu', '--baseline-dir', 'out/e1-1b-d4')
+.\training\wsl.cmd train start @b1 --dry-run
+.\training\wsl.cmd train start @b1
+```
+
+Version 3 stores the activation and factorisation in the run identity.
+Versions 1 and 2 keep CReLU and their original checkpoint identities.
+The control directory supplies E1's run, result and per-volume audit JSON.
+The trainer compares archive hashes, settings, validation offsets, audit
+totals and update count. It never loads E1 weights. The dry run checks
+configuration and sidecars only. Resume a paused run with
+`.\training\wsl.cmd train resume --run-dir out/b1-1b-d4`.
+
+After training, verify and quantise in one step.
+
+```powershell
+.\training\wsl.cmd train verify --run-dir out/b1-1b-d4 --quantize-to models/halfkp_wp_h512_e1_1b_d4_fact_screlu_quant.txt
+```
+
+Keep the archive, final checkpoint and float export available. This command
+checks the saved float model against an independent checkpoint evaluation,
+folds the shared table in float32 and quantises once. It tests the written
+file against integer predictions and both C++ evaluation paths before
+publishing it. Look for `quant_engine_parity` set to `pass`. The output
+path must be new. Omit `--quantize-to` to verify without producing a model.
+
+The direct-head headers are `SHAKEYBOT_HALFKP_WP_SCRELU_V1` and
+`SHAKEYBOT_HALFKP_WP_SCRELU_QUANT_V1`. For the quantised head, clamp
+to [0, QA], square in 32 bits, then multiply by signed weights and sum
+in 64 bits. Bias and divisor both use QA² × QW. Each scale is at most
+32,768. Convert to 1,200 cp per unit, round ties away from zero, then
+limit to ±30,000 cp. The engine selects the activation from the header.
+
+Build a separate release executable with `mingw32-make -j6 MODE=release CPU=auto BUILD_DIR=out/b1-engine`
+in a MinGW environment. Use `out/b1-engine/bin/ShakeyBot.exe` and
+`neural_halfkp_quant_accum` for **both** models. Older binaries cannot load
+SCReLU. Keep the E1 control model unchanged. Compare 1,000 colour-reversed
+opening pairs at 10 seconds per 50 moves with 256 MB hash per engine.
+Record the Cute Chess totals and PGN. A shortened match is provisional.
+
 ## Data and model
 
 - Inputs are corrected 7-Zip volumes with SHA-256 sidecars and producer provenance. Each solid group is read into bounded RAM and checked for size, order, CRC, member digest and decompressor success before release. The archive reader has a 512 MiB limit per uncompressed group. No CSV extraction directory is needed.

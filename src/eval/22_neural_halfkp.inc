@@ -22,6 +22,7 @@ struct HalfkpPerspectiveFeatures
 
 struct NeuralHalfkpModel
 {
+    bool screlu = false;
     AlignedVector<float> w1;
     AlignedVector<float> b1;
     AlignedVector<float> w2;
@@ -42,6 +43,8 @@ struct NeuralHalfkpModel
 
 struct NeuralHalfkpQuantModel
 {
+    bool screlu = false;
+    std::uint64_t generation = 0;
     AlignedVector<std::int16_t> w1;
     AlignedVector<std::int32_t> b1;
     AlignedVector<std::int16_t> w2;
@@ -215,12 +218,14 @@ bool load_neural_halfkp_model_impl(const std::string &path, std::string &error)
     std::string token;
     if (!(in >> token) ||
         (token != "SHAKEYBOT_HALFKP_WP_V1" &&
+         token != "SHAKEYBOT_HALFKP_WP_SCRELU_V1" &&
          token != "SHAKEYBOT_HALFKP_WP_2L_V1" &&
          token != "SHAKEYBOT_HALFKP_WP_3L_V1"))
     {
-        error = "bad HalfKP model header; expected SHAKEYBOT_HALFKP_WP_V1, SHAKEYBOT_HALFKP_WP_2L_V1, or SHAKEYBOT_HALFKP_WP_3L_V1";
+        error = "bad HalfKP model header (expected direct CReLU/SCReLU, 2L or 3L V1)";
         return false;
     }
+    const bool screlu = token == "SHAKEYBOT_HALFKP_WP_SCRELU_V1";
     const bool two_layer = token == "SHAKEYBOT_HALFKP_WP_2L_V1" || token == "SHAKEYBOT_HALFKP_WP_3L_V1";
     const bool three_layer = token == "SHAKEYBOT_HALFKP_WP_3L_V1";
 
@@ -266,6 +271,7 @@ bool load_neural_halfkp_model_impl(const std::string &path, std::string &error)
     }
 
     NeuralHalfkpModel candidate;
+    candidate.screlu = screlu;
     candidate.hidden_size = hidden;
     candidate.layer2_size = layer2;
     candidate.layer3_size = layer3;
@@ -292,6 +298,11 @@ bool load_neural_halfkp_model_impl(const std::string &path, std::string &error)
 
     if (!read_neural_float(in, candidate.output_scale_cp, error))
         return false;
+    if (screlu && (hidden > 512 || candidate.output_scale_cp != 1200.0f))
+    {
+        error = "SCReLU requires H1..512 and output_scale_cp 1200";
+        return false;
+    }
     if (candidate.output_scale_cp <= 0.0f)
     {
         error = "output_scale_cp must be positive";
@@ -429,12 +440,14 @@ bool load_neural_halfkp_quant_model_impl(const std::string &path, std::string &e
     std::string token;
     if (!(in >> token) ||
         (token != "SHAKEYBOT_HALFKP_WP_QUANT_V1" &&
+         token != "SHAKEYBOT_HALFKP_WP_SCRELU_QUANT_V1" &&
          token != "SHAKEYBOT_HALFKP_WP_2L_QUANT_V1" &&
          token != "SHAKEYBOT_HALFKP_WP_3L_QUANT_V1"))
     {
-        error = "bad HalfKP quantized model header; expected SHAKEYBOT_HALFKP_WP_QUANT_V1, SHAKEYBOT_HALFKP_WP_2L_QUANT_V1, or SHAKEYBOT_HALFKP_WP_3L_QUANT_V1";
+        error = "bad HalfKP quantized model header (expected direct CReLU/SCReLU, 2L or 3L V1)";
         return false;
     }
+    const bool screlu = token == "SHAKEYBOT_HALFKP_WP_SCRELU_QUANT_V1";
     const bool two_layer = token == "SHAKEYBOT_HALFKP_WP_2L_QUANT_V1" || token == "SHAKEYBOT_HALFKP_WP_3L_QUANT_V1";
     const bool three_layer = token == "SHAKEYBOT_HALFKP_WP_3L_QUANT_V1";
 
@@ -474,6 +487,7 @@ bool load_neural_halfkp_quant_model_impl(const std::string &path, std::string &e
     }
 
     NeuralHalfkpQuantModel candidate;
+    candidate.screlu = screlu;
     candidate.hidden_size = hidden;
     candidate.layer2_size = layer2;
     candidate.layer3_size = layer3;
@@ -560,6 +574,12 @@ bool load_neural_halfkp_quant_model_impl(const std::string &path, std::string &e
         return false;
     }
 
+    if (screlu && (hidden > 512 || candidate.output_scale_cp != 1200.0 ||
+                   candidate.activation_scale > 32768 || candidate.output_weight_scale > 32768))
+    {
+        error = "unsupported SCReLU dimensions or scales";
+        return false;
+    }
     if (!(in >> token) || token != "w1_i16")
     {
         error = "missing w1_i16";
@@ -592,6 +612,12 @@ bool load_neural_halfkp_quant_model_impl(const std::string &path, std::string &e
             v > static_cast<std::int64_t>(2147483647))
         {
             error = "b1_i32 value out of range";
+            return false;
+        }
+        constexpr auto limit = std::numeric_limits<std::int32_t>::max() - HALFKP_MAX_ACTIVE * 32768;
+        if (screlu && (v < -limit || v > limit))
+        {
+            error = "unsafe SCReLU hidden bias";
             return false;
         }
         value = static_cast<std::int32_t>(v);
@@ -695,6 +721,17 @@ bool load_neural_halfkp_quant_model_impl(const std::string &path, std::string &e
     {
         if (!read_neural_i64(in, candidate.b2, error))
             return false;
+        if (screlu)
+        {
+            // At H512, QA <= 2^15: square <= 2^30, absolute sum <= 2^55.
+            const std::int64_t qa = candidate.activation_scale;
+            const auto limit = std::numeric_limits<std::int64_t>::max() - 2 * hidden * qa * qa * 32768;
+            if (candidate.b2 < -limit || candidate.b2 > limit)
+            {
+                error = "unsafe SCReLU output bias";
+                return false;
+            }
+        }
     }
 
     if (in >> token)
@@ -705,6 +742,9 @@ bool load_neural_halfkp_quant_model_impl(const std::string &path, std::string &e
 
     candidate.loaded = true;
     candidate.path = path;
+    // Accumulators may outlive a reload, including a switch between H512 models.
+    static std::uint64_t generation = 0;
+    candidate.generation = ++generation;
     neural_halfkp_quant_model() = std::move(candidate);
     return true;
 }
@@ -782,6 +822,17 @@ static inline float halfkp_float_output_from_hidden(const NeuralHalfkpModel &mod
     }
 
     float output_norm = model.b2;
+    if (model.screlu)
+    {
+        for (int h = 0; h < hidden_size; ++h)
+        {
+            const float a = std::clamp(hidden[first][h], 0.0f, 1.0f);
+            const float b = std::clamp(hidden[second][h], 0.0f, 1.0f);
+            output_norm += a * a * model.w2[h];
+            output_norm += b * b * model.w2[hidden_size + h];
+        }
+        return output_norm;
+    }
     for (int h = 0; h < hidden_size; ++h)
     {
         output_norm += std::clamp(hidden[first][h], 0.0f, 1.0f) * model.w2[h];
@@ -817,6 +868,16 @@ static inline Score evaluate_neural_halfkp_white_pov(const Board &board)
 
 static inline Score halfkp_quant_output_to_cp(const NeuralHalfkpQuantModel &model, std::int64_t output_q)
 {
+    if (model.screlu)
+    {
+        // Exact ties away from zero. Only multiply the remainder (below 2^45)
+        // by 1200 so even a near-limit bias cannot overflow.
+        const std::int64_t qa = model.activation_scale;
+        const auto scale = qa * qa * model.output_weight_scale;
+        const auto magnitude = std::abs(std::clamp(output_q, -25 * scale, 25 * scale));
+        const auto cp = (magnitude / scale) * 1200 + ((magnitude % scale) * 1200 + scale / 2) / scale;
+        return static_cast<Score>(output_q < 0 ? -cp : cp);
+    }
     long double denom =
         static_cast<long double>(model.activation_scale) * static_cast<long double>(model.output_weight_scale);
     if (model.layer2_size > 0)
@@ -1016,6 +1077,27 @@ static inline std::int64_t halfkp_quant_output_from_hidden(
     }
 
     std::int64_t output_q = model.b2;
+    if (model.screlu)
+    {
+#if SHAKEYBOT_HAS_AVX2_KERNELS
+        if (neural_cpu_supports_avx2())
+        {
+            output_q += neural_dot_clamped_i32_i16_avx2<true>(
+                hidden[first].data(), model.w2.data(), hidden_size, model.activation_scale);
+            output_q += neural_dot_clamped_i32_i16_avx2<true>(
+                hidden[second].data(), model.w2.data() + hidden_size, hidden_size, model.activation_scale);
+            return output_q;
+        }
+#endif
+        for (int h = 0; h < hidden_size; ++h)
+        {
+            const std::int64_t a = std::clamp(hidden[first][h], 0, model.activation_scale);
+            const std::int64_t b = std::clamp(hidden[second][h], 0, model.activation_scale);
+            output_q += a * a * model.w2[h];
+            output_q += b * b * model.w2[hidden_size + h];
+        }
+        return output_q;
+    }
 #if SHAKEYBOT_HAS_AVX512_KERNELS
     if (neural_cpu_supports_avx512())
     {
@@ -1085,6 +1167,7 @@ static inline bool neural_halfkp_quant_accumulator_model_matches(const NeuralAcc
            accum.valid &&
            accum.quantized &&
            accum.halfkp &&
+           accum.halfkp_generation == model.generation &&
            accum.hidden_size == model.hidden_size &&
            accum.hidden_size > 0 &&
            accum.hidden_size <= NEURAL_SIMPLE_MAX_HIDDEN;
@@ -1211,6 +1294,7 @@ static inline void refresh_neural_halfkp_quant_accumulator_impl(const Board &boa
     }
 
     accum.hidden_size = model.hidden_size;
+    accum.halfkp_generation = model.generation;
     accum.board_hash = 0ULL;
     accum.quantized = true;
     accum.halfkp = true;
@@ -1237,6 +1321,7 @@ static inline void copy_neural_halfkp_quant_accumulator_impl(const NeuralAccumul
 {
     const int hidden = parent.hidden_size;
     child.hidden_size = hidden;
+    child.halfkp_generation = parent.halfkp_generation;
     child.board_hash = parent.board_hash;
     child.quantized = true;
     child.halfkp = true;
@@ -1353,8 +1438,7 @@ static inline bool materialize_neural_halfkp_quant_accumulator_for_move_impl(con
                                                                              NeuralAccumulatorStats *stats)
 {
     const NeuralHalfkpQuantModel &model = neural_halfkp_quant_model();
-    if (!model.loaded || !parent.valid || !parent.quantized || !parent.halfkp ||
-        parent.hidden_size != model.hidden_size || moving == chess::Piece::NONE)
+    if (!neural_halfkp_quant_accumulator_model_matches(parent) || moving == chess::Piece::NONE)
     {
         child = NeuralAccumulator{};
         return false;

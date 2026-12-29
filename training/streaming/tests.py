@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -219,6 +220,23 @@ class Streaming(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["config"]["baseline"]["run"],audit["run"])
         self.assertFalse((self.root/"dry").exists())
         invoke("matched",*args)
+        # The v2 control has its own v1 baseline metadata. Only the immediate
+        # predecessor should be used for B1, including the held-out panel.
+        e1=self.root/"matched"
+        ea=json.loads((e1/"audit-00000.json").read_text())
+        save(e1/"result.json",dict(result,run=ea["run"]))
+        b1=["--factorisation",FACTORISATION,"--baseline-dir",str(e1),"--activation","screlu"]
+        invoke("squared",*b1)
+        bcfg=json.loads((self.root/"squared/run.json").read_text())
+        self.assertEqual(bcfg["baseline"]["panels"],[ea["panel"]])
+        with self.assertRaisesRegex(ValueError,"control"):
+            invoke("wrong-control",*args,"--activation","screlu")
+        with self.assertRaisesRegex(ValueError,"Settings or archives"):
+            invoke("wrong-batch",*b1,"--batch-size","32")
+        with self.assertRaises(ValueError):
+            uses_factorisation(dict(bcfg,version=2))
+        with self.assertRaises(ValueError):
+            uses_factorisation(dict(bcfg,activation="unknown"))
         with self.assertRaisesRegex(ValueError,"Settings or archives"):
             invoke("wrong-seed",*args,"--seed","2")
         for field in ("step","totals"):
@@ -234,7 +252,10 @@ class Streaming(unittest.TestCase):
     def test_factorised_validation_and_checkpoint_fallback(self):
         self.validation_recovery(True)
 
-    def validation_recovery(self,factorised):
+    def test_screlu_validation_and_checkpoint_fallback(self):
+        self.validation_recovery(True,squared=True)
+
+    def validation_recovery(self,factorised,squared=False):
         path=self.root/"sample.7z"
         fixture(path)
         run=self.root/"saved"
@@ -245,6 +266,8 @@ class Streaming(unittest.TestCase):
                        "--pause-after-windows","1","--archive",str(path)]
                 if factorised:
                     args+=["--factorisation",FACTORISATION]
+                if squared:
+                    args+=["--activation","screlu"]
             with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
                 main()
             return json.loads((run/"status.json").read_text())
@@ -296,7 +319,72 @@ class Streaming(unittest.TestCase):
     def test_factorised_two_volume_gpu_resume(self):
         self.gpu_resume(True)
 
-    def gpu_resume(self,factorised):
+    def test_screlu_two_volume_gpu_resume(self):
+        self.gpu_resume(True,squared=True)
+
+    def test_screlu_forward_and_gradient(self):
+        import jax
+        import jax.numpy as jnp
+        args=(jax,jnp,1,5,0,0,"materialized")
+        p,forward=hp.build_halfkp_model(*args,activation="screlu")
+        control,_=hp.build_halfkp_model(*args)
+        for key,value in p.items():
+            np.testing.assert_array_equal(value,control[key])
+        p["b1"]=jnp.array([-.5,.25,.5,.75,1.5])
+        p["w2"]=jnp.arange(1,11,dtype=jnp.float32)
+        indices=jnp.zeros((2,2,1),dtype=jnp.int32)
+        mask=jnp.zeros_like(indices)
+        def score(bias):
+            return forward(dict(p,b1=bias),indices,mask,jnp.array([0,1]))
+        expected=np.dot([0,.0625,.25,.5625,1],[7,9,11,13,15])
+        np.testing.assert_allclose(score(p["b1"]),[expected,expected])
+        np.testing.assert_allclose(jax.grad(lambda b:score(b)[0])(p["b1"]),[0,4.5,11,19.5,0])
+        with self.assertRaises(ValueError):
+            hp.build_halfkp_model(jax,jnp,1,5,2,0,"materialized",activation="screlu")
+
+    def test_screlu_kernels_and_export(self):
+        p=dict(w1=np.zeros((hp.FEATURE_COUNT,1),np.float32),b1=np.array([.5],np.float32),
+               w2=np.array([1.,0.],np.float32),b2=np.float32(0),output_scale_cp=1200.)
+        paths=[]
+        for activation,expected in (("crelu",600),("screlu",300)):
+            path=self.root/activation
+            hp.export_model(p,path,activation=activation)
+            model=hp.load_exported_model(path)
+            self.assertEqual(model["activation"],activation)
+            q=hp.quantize_exported_model(model,32768,32767)
+            i=np.zeros((1,2,1),np.int32)
+            np.testing.assert_equal(hp.predict_quantized_cp(q,i,i,np.zeros(1)),[expected])
+            paths.append(path.with_suffix(".quant"))
+            hp.export_quantized_model(q,paths[-1])
+        for bad in (dict(b1=[1e8]),dict(b2=1e8),dict(output_scale_cp=100.),dict(w2=[2.,0.])):
+            with self.assertRaises(ValueError):
+                hp.quantize_exported_model(dict(model,**bad),32768,32767)
+        with self.assertRaises(ValueError):
+            hp.quantize_exported_model(model,32769,32767)
+        np.testing.assert_equal(hp.screlu_output_cp(np.array([-2**63,-1,0,1,2**63-1]),2400),
+                                [-30000,-1,0,1,30000])
+        text=paths[-1].read_text()
+        for i,(before,after) in enumerate([
+            ("SCRELU_QUANT_V1","SCRELU_QUANT_V2"),
+            ("output_scale_cp 1200","output_scale_cp 100"),
+            ("activation_scale 32768","activation_scale 32769"),
+            ("output_weight_scale 32767","output_weight_scale 0"),
+            ("b1_i32\n16384","b1_i32\n2147483647"),
+            ("b2_i64\n0","b2_i64\n9223372036854775807"),
+        ]):
+            self.assertIn(before,text)
+            bad_path=self.root/f"invalid-{i}.txt"
+            bad_path.write_text(text.replace(before,after))
+            paths.append(bad_path)
+        repo=Path(__file__).resolve().parents[2]
+        exe=self.root/"kernels"
+        for flags in ([],["-DSHAKEYBOT_ENABLE_AVX2_DISPATCH=1"]):
+            subprocess.run(["g++","-std=c++20","-O2","-Iexternal","-Iinclude",*flags,
+                            "training/streaming/test_screlu.cpp","src/config.cpp","src/path_utils.cpp",
+                            "-pthread","-o",exe],cwd=repo,check=True)
+            subprocess.run([exe,*paths],check=True)
+
+    def gpu_resume(self,factorised,squared=False):
         paths=[self.root/f"v{i}.7z" for i in (1,2)]
         for i,path in enumerate(paths,1):
             fixture(path,i)
@@ -308,6 +396,8 @@ class Streaming(unittest.TestCase):
                        "--archive",str(paths[0]),"--archive",str(paths[1])]
                 if factorised:
                     args+=["--factorisation",FACTORISATION]
+                if squared:
+                    args+=["--activation","screlu"]
             with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
                 main()
             return json.loads((root/"status.json").read_text())
@@ -323,6 +413,9 @@ class Streaming(unittest.TestCase):
             cp=next(p for p in root.glob("checkpoint-?.npz") if sha(p)==run["checkpoint"])
             cfg=json.loads((root/"run.json").read_text())
             self.assertEqual(uses_factorisation(cfg),factorised)
+            self.assertEqual(cfg.get("activation")=="screlu",squared)
+            with (root/"halfkp_model.txt").open() as f:
+                self.assertEqual(f.readline().strip(),hp.DIRECT_HEADERS[cfg.get("activation","crelu")])
             with np.load(cp,allow_pickle=False) as state:
                 params=checkpoint_parameters(state,cfg,run)
                 if factorised:

@@ -34,6 +34,8 @@ WHITE_PERSPECTIVE = 0
 BLACK_PERSPECTIVE = 1
 DEFAULT_HIDDEN_SIZE = 192
 OUTPUT_SCALE_CP = 1200.0
+DIRECT_HEADERS = {"crelu": "SHAKEYBOT_HALFKP_WP_V1", "screlu": "SHAKEYBOT_HALFKP_WP_SCRELU_V1"}
+QUANT_HEADERS = {"crelu": "SHAKEYBOT_HALFKP_WP_QUANT_V1", "screlu": "SHAKEYBOT_HALFKP_WP_SCRELU_QUANT_V1"}
 DEFAULT_LABEL_MODE = "cp_clip"
 DEFAULT_LABEL_PAWN_SCALE = 30.0
 DEFAULT_SHARD_ROWS = 200_000
@@ -1076,7 +1078,17 @@ def hidden_size_from_params(params: dict[str, np.ndarray]) -> int:
     return layer_sizes_from_params(params)[0]
 
 
-def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_cp: float = OUTPUT_SCALE_CP) -> None:
+def check_activation(activation, hidden, deep, scale=OUTPUT_SCALE_CP):
+    if activation not in DIRECT_HEADERS:
+        raise ValueError(f"Unknown HalfKP activation: {activation}")
+    if activation == "screlu" and (deep or not 1 <= hidden <= 512 or scale != OUTPUT_SCALE_CP):
+        raise ValueError("SCReLU requires a direct head, H1..512 and output_scale_cp 1200")
+
+
+def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_cp: float = OUTPUT_SCALE_CP,
+                 *, activation: str | None = None) -> None:
+    if activation is None:
+        activation = params.get("activation", "crelu")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     w1 = np.asarray(params["w1"], dtype=np.float32)
     b1 = np.asarray(params["b1"], dtype=np.float32)
@@ -1107,6 +1119,7 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
         w4 = np.asarray([], dtype=np.float32)
         b4 = np.asarray(0.0, dtype=np.float32)
         hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2})
+    check_activation(activation, hidden_size, has_layer2, output_scale_cp)
     with output_path.open("w", encoding="utf-8", newline="\n", buffering=1024*1024) as f:
         if has_layer3:
             f.write("SHAKEYBOT_HALFKP_WP_3L_V1\n")
@@ -1115,7 +1128,7 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
             f.write("SHAKEYBOT_HALFKP_WP_2L_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size} {layer2_size}\n")
         else:
-            f.write("SHAKEYBOT_HALFKP_WP_V1\n")
+            f.write(DIRECT_HEADERS[activation] + "\n")
             f.write(f"{FEATURE_COUNT} {hidden_size}\n")
         f.write(f"output_scale_cp {output_scale_cp:.9g}\n")
         f.write("w1\n")
@@ -1160,7 +1173,7 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
             f.write(f"{float(b2):.9g}\n")
 
 
-def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
+def load_exported_model(path: Path) -> dict[str, np.ndarray | float | str]:
     tokens = path.read_text(encoding="utf-8").split()
     pos = 0
 
@@ -1173,8 +1186,9 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
         return token
 
     header = take()
-    if header not in ("SHAKEYBOT_HALFKP_WP_V1", "SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1"):
+    if header not in (*DIRECT_HEADERS.values(), "SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1"):
         raise ValueError("bad model header")
+    activation = "screlu" if header == DIRECT_HEADERS["screlu"] else "crelu"
     has_layer2 = header in ("SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1")
     has_layer3 = header == "SHAKEYBOT_HALFKP_WP_3L_V1"
     features = int(take())
@@ -1186,6 +1200,7 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
     if take() != "output_scale_cp":
         raise ValueError("missing output_scale_cp")
     output_scale_cp = float(take())
+    check_activation(activation, hidden, has_layer2, output_scale_cp)
     if take() != "w1":
         raise ValueError("missing w1")
     w1 = np.asarray([float(take()) for _ in range(FEATURE_COUNT * hidden)], dtype=np.float32)
@@ -1239,7 +1254,8 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
     b2 = float(take())
     if pos != len(tokens):
         raise ValueError("extra tokens after b2")
-    return {"w1": w1, "b1": b1, "w2": w2, "b2": np.float32(b2), "output_scale_cp": output_scale_cp}
+    return {"w1": w1, "b1": b1, "w2": w2, "b2": np.float32(b2), "output_scale_cp": output_scale_cp,
+            "activation": activation}
 
 
 def auto_i16_scale(values: np.ndarray, cap: int) -> int:
@@ -1261,11 +1277,11 @@ def parse_quant_scale(value: str, values: np.ndarray, cap: int, name: str) -> in
     return scale
 
 
-def quantize_exported_model(model: dict[str, np.ndarray | float],
+def quantize_exported_model(model: dict[str, np.ndarray | float | str],
                             activation_scale: int,
                             output_weight_scale: int,
                             layer2_weight_scale: int | None = None,
-                            layer3_weight_scale: int | None = None) -> dict[str, np.ndarray | int | float]:
+                            layer3_weight_scale: int | None = None) -> dict[str, np.ndarray | int | float | str]:
     w1 = np.asarray(model["w1"], dtype=np.float32)
     b1 = np.asarray(model["b1"], dtype=np.float32)
     w2 = np.asarray(model["w2"], dtype=np.float32)
@@ -1299,6 +1315,17 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
         b4 = np.asarray(0.0, dtype=np.float32)
         hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2})
 
+    activation = model.get("activation", "crelu")
+    check_activation(activation, hidden_size, has_layer2, output_scale_cp)
+    if activation == "screlu":
+        if not (1 <= activation_scale <= 32768 and 1 <= output_weight_scale <= 32768):
+            raise ValueError("SCReLU integer scales must be in 1..32768")
+        for values, scale in ((w1, activation_scale), (w2, output_weight_scale)):
+            if not np.isfinite(values).all() or float(np.max(np.abs(values))) * scale > 32767:
+                raise ValueError("Invalid SCReLU int16 weight scale")
+        # Leave headroom for every active row, including incremental updates.
+        if not np.isfinite(b1).all() or float(np.max(np.abs(b1))) * activation_scale > 2**31-1-MAX_ACTIVE*32768:
+            raise ValueError("Unsafe SCReLU hidden bias")
     w1_q = np.rint(w1 * activation_scale).clip(-32768, 32767).astype(np.int16)
     b1_q = np.rint(b1 * activation_scale).astype(np.int32)
     if has_layer2:
@@ -1346,8 +1373,13 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
             "layer3_size": 0,
         }
     w2_q = np.rint(w2 * output_weight_scale).clip(-32768, 32767).astype(np.int16)
-    b2_q = np.int64(round(float(b2) * activation_scale * output_weight_scale))
+    head_scale = activation_scale**2 if activation == "screlu" else activation_scale
+    bias = round(float(b2) * head_scale * output_weight_scale)
+    if activation == "screlu" and abs(bias) > 2**63-1 - 2*hidden_size*head_scale*32768:
+        raise ValueError("Unsafe SCReLU output bias")
+    b2_q = np.int64(bias)
     return {
+        "activation": activation,
         "w1_q": w1_q,
         "b1_q": b1_q,
         "w2_q": w2_q,
@@ -1361,7 +1393,7 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
     }
 
 
-def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: Path) -> None:
+def export_quantized_model(q: dict[str, np.ndarray | int | float | str], output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     w1_q = np.asarray(q["w1_q"], dtype=np.int16)
     b1_q = np.asarray(q["b1_q"], dtype=np.int32)
@@ -1369,6 +1401,8 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
     hidden_size = int(q["hidden_size"])
     layer2_size = int(q.get("layer2_size", 0))
     layer3_size = int(q.get("layer3_size", 0))
+    activation = q.get("activation", "crelu")
+    check_activation(activation, hidden_size, layer2_size or layer3_size, q["output_scale_cp"])
     with output_path.open("w", encoding="utf-8", newline="\n") as f:
         if layer3_size > 0:
             f.write("SHAKEYBOT_HALFKP_WP_3L_QUANT_V1\n")
@@ -1377,7 +1411,7 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
             f.write("SHAKEYBOT_HALFKP_WP_2L_QUANT_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size} {layer2_size}\n")
         else:
-            f.write("SHAKEYBOT_HALFKP_WP_QUANT_V1\n")
+            f.write(QUANT_HEADERS[activation] + "\n")
             f.write(f"{FEATURE_COUNT} {hidden_size}\n")
         f.write(f"output_scale_cp {float(q['output_scale_cp']):.9g}\n")
         f.write(f"activation_scale {int(q['activation_scale'])}\n")
@@ -1439,10 +1473,15 @@ def order_perspectives(hidden: np.ndarray, stm: np.ndarray) -> np.ndarray:
     return np.concatenate([white, black], axis=1)
 
 
-def predict_numpy(params: dict[str, np.ndarray], indices: np.ndarray, mask: np.ndarray, stm: np.ndarray) -> np.ndarray:
+def predict_numpy(params, indices: np.ndarray, mask: np.ndarray, stm: np.ndarray, *, activation=None) -> np.ndarray:
+    if activation is None:
+        activation = params.get("activation", "crelu")
+    check_activation(activation, len(params["b1"]), "w3" in params)
     hidden = params["w1"][indices] * mask[..., None]
     hidden = hidden.sum(axis=2) + params["b1"]
     hidden = np.clip(order_perspectives(hidden, stm), 0.0, 1.0)
+    if activation == "screlu":
+        hidden = np.square(hidden)
     if "w4" in params:
         hidden2 = hidden @ params["w2"] + params["b2"]
         hidden2 = np.clip(hidden2, 0.0, 1.0)
@@ -1456,7 +1495,15 @@ def predict_numpy(params: dict[str, np.ndarray], indices: np.ndarray, mask: np.n
     return hidden @ params["w2"] + params["b2"]
 
 
-def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
+def screlu_output_cp(output_q, denominator):
+    """Exact integer conversion with symmetric ties away from zero and a 30,000 cp cap."""
+    # Multiplying an entire int64 dot product by 1200 could overflow.
+    limited = np.clip(output_q, -25 * denominator, 25 * denominator)
+    whole, remainder = np.divmod(np.abs(limited), denominator)
+    return np.sign(limited) * (whole * 1200 + (remainder * 1200 + denominator // 2) // denominator)
+
+
+def predict_quantized_cp(q: dict[str, np.ndarray | int | float | str],
                          indices: np.ndarray,
                          mask: np.ndarray,
                          stm: np.ndarray) -> np.ndarray:
@@ -1466,6 +1513,9 @@ def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
     hidden_q = w1_q[indices] * mask[..., None]
     hidden_q = hidden_q.sum(axis=2, dtype=np.int64) + b1_q
     hidden_q = np.clip(order_perspectives(hidden_q, stm), 0, int(q["activation_scale"]))
+    if q.get("activation") == "screlu":
+        output_q = np.square(hidden_q) @ w2_q + q["b2_q"]
+        return screlu_output_cp(output_q, int(q["activation_scale"])**2 * int(q["output_weight_scale"]))
     if int(q.get("layer3_size", 0)) > 0:
         b2_q = np.asarray(q["b2_q"], dtype=np.int64)
         w3_q = np.asarray(q["w3_q"], dtype=np.int64)
@@ -1499,18 +1549,7 @@ def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
 
 def command_quantize(args: argparse.Namespace) -> int:
     model = load_exported_model(Path(args.input))
-    params = {
-        "w1": np.asarray(model["w1"], dtype=np.float32),
-        "b1": np.asarray(model["b1"], dtype=np.float32),
-        "w2": np.asarray(model["w2"], dtype=np.float32),
-        "b2": np.asarray(model["b2"], dtype=np.float32),
-    }
-    if "w3" in model:
-        params["w3"] = np.asarray(model["w3"], dtype=np.float32)
-        params["b3"] = np.asarray(model["b3"], dtype=np.float32)
-    if "w4" in model:
-        params["w4"] = np.asarray(model["w4"], dtype=np.float32)
-        params["b4"] = np.asarray(model["b4"], dtype=np.float32)
+    params = model
     activation_scale = parse_quant_scale(args.activation_scale, params["w1"], args.scale_cap, "activation_scale")
     if "w4" in params:
         layer2_weight_scale = parse_quant_scale(args.layer2_weight_scale, params["w2"], args.scale_cap, "layer2_weight_scale")
@@ -1624,18 +1663,7 @@ def command_make_smoke_model(args: argparse.Namespace) -> int:
 
 def command_check_export(args: argparse.Namespace) -> int:
     model = load_exported_model(Path(args.model))
-    params = {
-        "w1": np.asarray(model["w1"], dtype=np.float32),
-        "b1": np.asarray(model["b1"], dtype=np.float32),
-        "w2": np.asarray(model["w2"], dtype=np.float32),
-        "b2": np.asarray(model["b2"], dtype=np.float32),
-    }
-    if "w3" in model:
-        params["w3"] = np.asarray(model["w3"], dtype=np.float32)
-        params["b3"] = np.asarray(model["b3"], dtype=np.float32)
-    if "w4" in model:
-        params["w4"] = np.asarray(model["w4"], dtype=np.float32)
-        params["b4"] = np.asarray(model["b4"], dtype=np.float32)
+    params = model
     indices, mask, stm = encode_fen_halfkp(args.fen)
     pred_norm = float(predict_numpy(params, indices[None, :, :], mask[None, :, :], np.asarray([stm], dtype=np.int8))[0])
     scale = float(model["output_scale_cp"])
@@ -1645,18 +1673,7 @@ def command_check_export(args: argparse.Namespace) -> int:
 
 def command_eval_shards(args: argparse.Namespace) -> int:
     model = load_exported_model(Path(args.model))
-    params = {
-        "w1": np.asarray(model["w1"], dtype=np.float32),
-        "b1": np.asarray(model["b1"], dtype=np.float32),
-        "w2": np.asarray(model["w2"], dtype=np.float32),
-        "b2": np.asarray(model["b2"], dtype=np.float32),
-    }
-    if "w3" in model:
-        params["w3"] = np.asarray(model["w3"], dtype=np.float32)
-        params["b3"] = np.asarray(model["b3"], dtype=np.float32)
-    if "w4" in model:
-        params["w4"] = np.asarray(model["w4"], dtype=np.float32)
-        params["b4"] = np.asarray(model["b4"], dtype=np.float32)
+    params = model
 
     shard_dir = Path(args.shard_dir)
     if args.split == "val":
@@ -1788,8 +1805,10 @@ def command_test_augmentation(_: argparse.Namespace) -> int:
     return 0
 
 
-def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, feature_transformer):
+def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, feature_transformer,
+                       *, activation="crelu"):
     """Shared initial weights and White-POV forward pass for both input paths."""
+    check_activation(activation, hidden_size, layer2_size or layer3_size)
     key = jax.random.PRNGKey(seed)
     key, k1, k2, k3, k4 = jax.random.split(key, 5)
     params = {
@@ -1849,6 +1868,8 @@ def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, fe
             )
         _ = stm
         hidden = jnp.clip(jnp.concatenate([white, black], axis=1), 0.0, 1.0)
+        if activation == "screlu":
+            hidden = jnp.square(hidden)
         if layer3_size > 0:
             hidden2 = hidden @ p["w2"] + p["b2"]
             hidden2 = jnp.clip(hidden2, 0.0, 1.0)

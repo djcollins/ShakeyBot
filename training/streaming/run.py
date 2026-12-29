@@ -184,6 +184,10 @@ def execute(root,cfg,args,report,stop):
         steps=(totals["train"]+cfg["batch"]-1)//cfg["batch"]
         check(totals==control["totals"] and steps==control["step"],
               "Audit counts or expected updates differ from baseline")
+        if "panels" in control:
+            offsets=[json.loads((root/f"audit-{i:05d}.json").read_text())["panel"]
+                     for i in range(len(volumes))]
+            check(offsets==control["panels"],"Fixed validation sample differs from E1")
         report("baseline_matched",run=control["run"],expected_updates=steps)
     if args.action=="audit":
         report("ready",**totals)

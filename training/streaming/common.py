@@ -21,11 +21,15 @@ def check(ok,message):
 def uses_factorisation(cfg):
     # v1 must remain readable with its original run digest. Older trainers
     # reject v2 before attempting to restore its extra optimiser state.
-    if cfg["version"] == 1:
+    version = cfg["version"]
+    if version in (1, 2):
+        check("activation" not in cfg, "Legacy runs must use implicit CReLU")
+    if version == 1:
         check("factorisation" not in cfg, "Unexpected factorisation in a v1 run")
         return False
-    check(cfg["version"] == 2 and cfg.get("factorisation") == FACTORISATION,
-          "Unknown run version or factorisation")
+    check((version == 2 or (version == 3 and cfg.get("activation") == "screlu"))
+          and cfg.get("factorisation") == FACTORISATION,
+          "Unknown run version, activation or factorisation")
     return True
 
 

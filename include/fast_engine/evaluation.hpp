@@ -62,6 +62,7 @@ namespace fast_engine
         alignas(64) Storage storage{};
         int hidden_size = 0;
         std::uint64_t board_hash = 0ULL;
+        std::uint64_t halfkp_generation = 0;
         bool quantized = false;
         bool halfkp = false;
         bool valid = false;

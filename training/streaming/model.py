@@ -74,7 +74,9 @@ class Model:
         check(self.device.platform=="gpu","CUDA device required. Check WSL JAX configuration.")
         self.batch=cfg["batch"]
         self.factorised=uses_factorisation(cfg)
-        self.params,plain_forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized")
+        self.activation=cfg.get("activation","crelu")
+        self.params,plain_forward=hp.build_halfkp_model(
+            jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized",activation=self.activation)
         if self.factorised:
             # Preserve the control's random keys and effective initial weights.
             self.params["psqt"]=jnp.zeros((PIECE_SQUARES,cfg["hidden"]),dtype=jnp.float32)
@@ -211,12 +213,12 @@ class Model:
         tmp=root/"halfkp_model.txt.part"
         effective=fold(self.jax.device_get(self.params))
         check(np.isfinite(effective["w1"]).all(),"Nonfinite folded HalfKP weights")
-        hp.export_model(effective,tmp,1200.)
+        hp.export_model(effective,tmp,1200.,activation=self.activation)
         # Parse the float export one row at a time. Splitting all 21M text
         # tokens into Python objects would overwhelm the streaming budget.
         loaded={}
         with tmp.open(buffering=1024*1024) as f:
-            check(f.readline().strip()=="SHAKEYBOT_HALFKP_WP_V1","Unexpected export format")
+            check(f.readline().strip()==hp.DIRECT_HEADERS[self.activation],"Unexpected export format")
             features,hidden=map(int,f.readline().split())
             check((features,hidden)==self.params["w1"].shape and
                   f.readline().split()==["output_scale_cp","1200"],"Export metadata mismatch")
@@ -239,7 +241,7 @@ class Model:
         np.testing.assert_array_equal(np.asarray(self.predict_plain(reloaded,i,m,s))[:len(sample)],expected)
         with self.jax.default_matmul_precision("highest"):
             full_precision=np.asarray(self.predict_plain(reloaded,i,m,s))[:len(sample)]
-        actual=hp.predict_numpy(loaded,sample["i"],sample["m"],sample["s"])
+        actual=hp.predict_numpy(loaded,sample["i"],sample["m"],sample["s"],activation=self.activation)
         np.testing.assert_allclose(actual,full_precision,rtol=1e-4,atol=2e-5)
         print(f"Export verified. Max default GPU vs FP32 difference: {1200*np.max(np.abs(expected-actual)):.5f} cp",flush=True)
         os.replace(tmp,root/"halfkp_model.txt")

@@ -51,17 +51,33 @@ def initial(args):
                 model="halfkp_wp", shuffle="PCG64-volume-window-v1")
     if args.factorisation:
         cfg.update(version=2, factorisation=args.factorisation)
+    if args.activation:
+        cfg.update(version=3, activation=args.activation)
+    uses_factorisation(cfg)
     if args.baseline_dir:
         control=json.loads((args.baseline_dir/"run.json").read_text())
         result=json.loads((args.baseline_dir/"result.json").read_text())
-        check(not uses_factorisation(control) and result["epoch"]==1,
-              "Expected a completed, unfactorised one-epoch baseline")
+        uses_factorisation(control)
+        check(control["version"] == cfg["version"]-1 and result["epoch"]==1,
+              "Expected a completed one-epoch control (v1 for E1, v2 E1 for B1)")
         # Allow relocating the archives without changing their content or order.
         def comparable(settings):
             return dict(settings, ledger=[a["sha256"] for a in settings["ledger"]])
-        expected=dict(control,version=2,factorisation=FACTORISATION)
+        expected=dict(control,version=cfg["version"],factorisation=FACTORISATION)
+        if args.activation:
+            # E1 may itself have been matched to a v1 control.
+            expected.pop("baseline",None)
+            expected["activation"]=args.activation
         check(comparable(cfg)==comparable(expected),"Settings or archives differ from baseline")
         cfg["baseline"]=dict(run=result["run"],totals=result["totals"],step=result["step"])
+        if args.activation:
+            panels=[]
+            for idx,entry in enumerate(control["ledger"]):
+                audit=json.loads((args.baseline_dir/f"audit-{idx:05d}.json").read_text())
+                check(audit["run"]==result["run"] and audit["sha256"]==entry["sha256"]
+                      and audit["offset"]==audit["totals"]["source"], "Incomplete E1 audit")
+                panels.append(audit["panel"])
+            cfg["baseline"]["panels"]=panels
     return cfg
 
 
@@ -77,6 +93,8 @@ def main():
     p.add_argument("--seed",type=int,default=1)
     p.add_argument("--factorisation", choices=[FACTORISATION],
                    help="Train shared piece-square weights and merge them on export (start/audit only)")
+    p.add_argument("--activation", choices=["screlu"],
+                   help="B1 squared clipped activation with psqt-v1 (default CReLU)")
     p.add_argument("--baseline-dir", type=Path,
                    help="Check settings, archive hashes, counts and updates against a completed control")
     p.add_argument("--dry-run",action="store_true",
@@ -85,6 +103,8 @@ def main():
     p.add_argument("--pause-after-windows",type=int,default=0,help="Controlled interruption for recovery checks")
     p.add_argument("--watch",action="store_true",help="Follow status updates until training stops")
     args=p.parse_args()
+    if args.activation and (not args.factorisation or args.action not in ("start","audit")):
+        p.error("--activation screlu requires --factorisation psqt-v1 on start or audit")
     if args.factorisation and args.action not in ("start","audit"):
         p.error("Factorisation is set at start or audit. Resume uses the saved run settings.")
     if args.baseline_dir and not args.factorisation:

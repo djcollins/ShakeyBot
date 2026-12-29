@@ -24,6 +24,7 @@
 !/streaming/__init__.py
 !/streaming/__main__.py
 !/streaming/check_engine.cpp
+!/streaming/test_screlu.cpp
 !/streaming/common.py
 !/streaming/legacy.py
 !/streaming/model.py
