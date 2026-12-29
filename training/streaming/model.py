@@ -3,11 +3,14 @@ from collections import deque
 import json
 import math
 import os
+from pathlib import Path
+import time
 import numpy as np
 
 from training import halfkp_train as hp
 from .common import atomic, check, save, sha, uses_factorisation
 from .source import DTYPE
+from . import comparison
 
 
 # HalfKP index = 640 * own_king_square + 64 * relative_piece + piece_square.
@@ -74,7 +77,10 @@ class Model:
         check(self.device.platform=="gpu","CUDA device required. Check WSL JAX configuration.")
         self.batch=cfg["batch"]
         self.factorised=uses_factorisation(cfg)
-        self.params,plain_forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized")
+        self.heads=cfg["version"]==4
+        self.trained_per_head=np.zeros(hp.HEAD_COUNT,dtype=np.int64)
+        self.params,plain_forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,
+                                                        "materialized",material_heads=self.heads)
         if self.factorised:
             # Preserve the control's random keys and effective initial weights.
             self.params["psqt"]=jnp.zeros((PIECE_SQUARES,cfg["hidden"]),dtype=jnp.float32)
@@ -94,10 +100,37 @@ class Model:
         def step(p,opt,inputs,n):
             value,g=jax.value_and_grad(loss)(p,*inputs,n)
             updates,opt=tx.update(g,opt,p)
-            return optax.apply_updates(p,updates),opt,value
+            counts=None
+            if self.heads:
+                # Count only committed examples. Padding always has a zero mask.
+                m=inputs[1]
+                pieces=jnp.sum(m,axis=2,dtype=jnp.int32)
+                ids=(pieces[:,0]+1)//8
+                valid=(pieces[:,0]==pieces[:,1]) & (jnp.max(m,axis=(1,2))<=1)
+                real=valid & (jnp.arange(self.batch)<n)
+                counts=jnp.sum(real[:,None] & (ids[:,None]==jnp.arange(hp.HEAD_COUNT)),axis=0)
+            return optax.apply_updates(p,updates),opt,value,counts
         self.step=jax.jit(step,donate_argnums=(0,1))
         self.predict=jax.jit(forward)
         self.predict_plain=jax.jit(plain_forward)
+        if self.heads:
+            self.predict_all=jax.jit(lambda p,i,m,s: plain_forward(fold(p),i,m,s,all_heads=True))
+
+    def load_control(self,cfg):
+        from .verify import checkpoint_parameters
+        control=cfg["baseline"]
+        path=Path(control["path"])
+        check(sha(path)==control["checkpoint"],"Frozen E1 checkpoint changed")
+        e1=dict(version=2,hidden=cfg["hidden"],factorisation=cfg["factorisation"])
+        with np.load(path,allow_pickle=False) as data:
+            self.control=self.jax.device_put(checkpoint_parameters(data,e1,control))
+
+    def record_step(self,loss,n,counts):
+        if self.heads:
+            values=np.asarray(counts)
+            check(int(values.sum())==n,"Invalid HalfKP masks or head counts")
+            self.trained_per_head+=values
+        return float(loss)*n
 
     def inputs(self,data):
         if len(data)<self.batch:
@@ -124,15 +157,14 @@ class Model:
             if not pending:
                 break
             inputs,n=pending.popleft()
-            self.params,self.opt,loss=self.step(self.params,self.opt,inputs,np.int32(n))
-            dispatched.append((loss,n))
+            self.params,self.opt,loss,counts=self.step(self.params,self.opt,inputs,np.int32(n))
+            dispatched.append((loss,n,counts))
             total+=n
             nsteps+=1
             if len(dispatched)>=2:
-                v,count=dispatched.popleft()
-                losses+=float(v)*count
-        for v,count in dispatched:
-            losses+=float(v)*count
+                losses+=self.record_step(*dispatched.popleft())
+        for item in dispatched:
+            losses+=self.record_step(*item)
         self.jax.block_until_ready((self.params,self.opt))
         check(math.isfinite(losses),"Nonfinite loss. Stopping before checkpoint.")
         self.carry=carry
@@ -142,7 +174,15 @@ class Model:
         for start in range(0,len(rows),self.batch):
             data=rows[start:start+self.batch]
             i,m,s,_=self.inputs(data)
-            pred=np.asarray(self.predict(self.params,i,m,s))[:len(data)]
+            if "comparison" in metrics:
+                scores=np.asarray(self.predict_all(self.params,i,m,s))[:len(data)]
+                started=time.monotonic()
+                control=np.asarray(self.predict(self.control,i,m,s))[:len(data)]
+                metrics["comparison"]["e1_seconds"]+=time.monotonic()-started
+                pred=comparison.update(metrics["comparison"],data,scores,control)
+                update_metrics(metrics["e1"],control,data)
+            else:
+                pred=np.asarray(self.predict(self.params,i,m,s))[:len(data)]
             update_metrics(metrics,pred,data)
 
     def checkpoint(self,root,run_id,state):
@@ -150,6 +190,9 @@ class Model:
         slot=(state["generation"]+1)%2
         path=root/f"checkpoint-{slot}.npz"
         meta=dict(state,generation=state["generation"]+1,run=run_id)
+        if self.heads:
+            check(int(self.trained_per_head.sum())==state["trained"],"Training head counts differ")
+            meta.update(head_mapping=hp.HEAD_MAPPING,trained_per_head=self.trained_per_head.tolist())
         tree=self.jax.device_get((self.params,self.opt))
         leaves=self.jax.tree_util.tree_leaves(tree)
         check(all(np.isfinite(x).all() for x in leaves),"Invalid model or Adam state")
@@ -203,6 +246,12 @@ class Model:
                 check(self.carry.dtype==DTYPE and len(self.carry)<self.batch and
                       len(self.carry)+meta["trained"]==meta["offered"],"Invalid carry")
                 check(int(self.opt[0].count)==meta["step"],"Optimizer step mismatch")
+                if self.heads:
+                    self.trained_per_head=np.asarray(meta.pop("trained_per_head"),dtype=np.int64)
+                    check(meta.pop("head_mapping")==hp.HEAD_MAPPING and
+                          self.trained_per_head.shape==(hp.HEAD_COUNT,) and
+                          self.trained_per_head.min()>=0 and self.trained_per_head.sum()==meta["trained"],
+                          "Checkpoint head mapping or counts differ")
                 return meta,checksum
         check(not refs,"Neither checkpoint is intact")
         return None,None
@@ -216,9 +265,12 @@ class Model:
         # tokens into Python objects would overwhelm the streaming budget.
         loaded={}
         with tmp.open(buffering=1024*1024) as f:
-            check(f.readline().strip()=="SHAKEYBOT_HALFKP_WP_V1","Unexpected export format")
-            features,hidden=map(int,f.readline().split())
-            check((features,hidden)==self.params["w1"].shape and
+            header=hp.HEAD_HEADER if self.heads else "SHAKEYBOT_HALFKP_WP_V1"
+            check(f.readline().strip()==header,"Unexpected export format")
+            dims=[str(x) for x in self.params["w1"].shape]
+            if self.heads:
+                dims.extend([str(hp.HEAD_COUNT),hp.HEAD_MAPPING])
+            check(f.readline().split()==dims and
                   f.readline().split()==["output_scale_cp","1200"],"Export metadata mismatch")
             for name in ("w1","b1","w2","b2"):
                 check(f.readline().strip()==name,"Export tensor order mismatch")

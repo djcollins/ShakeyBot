@@ -29,6 +29,10 @@ except ImportError:
 
 FEATURE_COUNT = 64 * 64 * 5 * 2
 MAX_ACTIVE = 30
+HEAD_COUNT = 4
+HEAD_MAPPING = "pieces-8-v1"
+HEAD_HEADER = "SHAKEYBOT_HALFKP_WP_HEADS_V1"
+HEAD_QUANT_HEADER = "SHAKEYBOT_HALFKP_WP_HEADS_QUANT_V1"
 PERSPECTIVE_COUNT = 2
 WHITE_PERSPECTIVE = 0
 BLACK_PERSPECTIVE = 1
@@ -1030,6 +1034,20 @@ def load_shard_manifest(shard_dir: Path) -> dict[str, object]:
     return manifest
 
 
+def piece_counts(mask: np.ndarray) -> np.ndarray:
+    """Count each non-king once. HalfKP contains no king features."""
+    if mask.ndim != 3 or mask.shape[1:] != (2, MAX_ACTIVE) or not np.all((mask == 0) | (mask == 1)):
+        raise ValueError("invalid HalfKP masks")
+    counts = mask.sum(axis=2, dtype=np.int32)
+    if not np.array_equal(counts[:, 0], counts[:, 1]):
+        raise ValueError("HalfKP perspective counts disagree")
+    return counts[:, 0] + 2
+
+
+def material_head_indices(mask: np.ndarray) -> np.ndarray:
+    return (piece_counts(mask) - 1) // 8
+
+
 def layer_sizes_from_params(params: dict[str, np.ndarray]) -> tuple[int, int, int]:
     w1 = np.asarray(params["w1"])
     b1 = np.asarray(params["b1"])
@@ -1040,7 +1058,11 @@ def layer_sizes_from_params(params: dict[str, np.ndarray]) -> tuple[int, int, in
     if b1.shape != (hidden_size,):
         raise ValueError(f"unexpected model shape: w1={w1.shape} b1={b1.shape}")
     if "w3" not in params:
-        if w2.shape != (PERSPECTIVE_COUNT * hidden_size,):
+        if w2.ndim == 2:
+            if (not 1 <= hidden_size <= 512 or w2.shape != (HEAD_COUNT, 2 * hidden_size)
+                    or np.shape(params.get("b2")) != (HEAD_COUNT,)):
+                raise ValueError("invalid HalfKP material heads")
+        elif w2.shape != (PERSPECTIVE_COUNT * hidden_size,):
             raise ValueError(f"unexpected model shape: w1={w1.shape} b1={b1.shape} w2={w2.shape}")
         return hidden_size, 0, 0
 
@@ -1106,9 +1128,14 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
         b3 = np.asarray(0.0, dtype=np.float32)
         w4 = np.asarray([], dtype=np.float32)
         b4 = np.asarray(0.0, dtype=np.float32)
-        hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2})
+        hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2, "b2": b2})
     with output_path.open("w", encoding="utf-8", newline="\n", buffering=1024*1024) as f:
-        if has_layer3:
+        heads = not has_layer2 and w2.ndim == 2
+        if heads:
+            if output_scale_cp != OUTPUT_SCALE_CP:
+                raise ValueError("material heads require output_scale_cp 1200")
+            f.write(f"{HEAD_HEADER}\n{FEATURE_COUNT} {hidden_size} {HEAD_COUNT} {HEAD_MAPPING}\n")
+        elif has_layer3:
             f.write("SHAKEYBOT_HALFKP_WP_3L_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size} {layer2_size} {layer3_size}\n")
         elif has_layer2:
@@ -1126,7 +1153,7 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
         f.write(" ".join(f"{float(x):.9g}" for x in b1))
         f.write("\n")
         f.write("w2\n")
-        if has_layer2:
+        if has_layer2 or heads:
             for row in w2:
                 f.write(" ".join(f"{float(x):.9g}" for x in row))
                 f.write("\n")
@@ -1134,7 +1161,9 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
             f.write(" ".join(f"{float(x):.9g}" for x in w2))
             f.write("\n")
         f.write("b2\n")
-        if has_layer2:
+        if heads:
+            f.write(" ".join(f"{float(x):.9g}" for x in b2) + "\n")
+        elif has_layer2:
             f.write(" ".join(f"{float(x):.9g}" for x in b2))
             f.write("\n")
             f.write("w3\n")
@@ -1173,12 +1202,15 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
         return token
 
     header = take()
-    if header not in ("SHAKEYBOT_HALFKP_WP_V1", "SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1"):
+    heads = header == HEAD_HEADER
+    if header not in (HEAD_HEADER, "SHAKEYBOT_HALFKP_WP_V1", "SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1"):
         raise ValueError("bad model header")
     has_layer2 = header in ("SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1")
     has_layer3 = header == "SHAKEYBOT_HALFKP_WP_3L_V1"
     features = int(take())
     hidden = int(take())
+    if heads and (hidden > 512 or int(take()) != HEAD_COUNT or take() != HEAD_MAPPING):
+        raise ValueError("invalid HalfKP material head dimensions or mapping")
     layer2 = int(take()) if has_layer2 else 0
     layer3 = int(take()) if has_layer3 else 0
     if features != FEATURE_COUNT or hidden <= 0 or layer2 < 0 or layer3 < 0:
@@ -1186,6 +1218,8 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
     if take() != "output_scale_cp":
         raise ValueError("missing output_scale_cp")
     output_scale_cp = float(take())
+    if heads and output_scale_cp != OUTPUT_SCALE_CP:
+        raise ValueError("invalid HalfKP material head scale")
     if take() != "w1":
         raise ValueError("missing w1")
     w1 = np.asarray([float(take()) for _ in range(FEATURE_COUNT * hidden)], dtype=np.float32)
@@ -1195,7 +1229,7 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
     b1 = np.asarray([float(take()) for _ in range(hidden)], dtype=np.float32)
     if take() != "w2":
         raise ValueError("missing w2")
-    w2_count = PERSPECTIVE_COUNT * hidden * layer2 if has_layer2 else PERSPECTIVE_COUNT * hidden
+    w2_count = PERSPECTIVE_COUNT * hidden * (layer2 if has_layer2 else HEAD_COUNT if heads else 1)
     w2 = np.asarray([float(take()) for _ in range(w2_count)], dtype=np.float32)
     if has_layer2:
         w2 = w2.reshape((PERSPECTIVE_COUNT * hidden, layer2))
@@ -1236,7 +1270,11 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
         if pos != len(tokens):
             raise ValueError("extra tokens after b3")
         return {"w1": w1, "b1": b1, "w2": w2, "b2": b2, "w3": w3, "b3": b3, "output_scale_cp": output_scale_cp}
-    b2 = float(take())
+    if heads:
+        w2 = w2.reshape(HEAD_COUNT, 2 * hidden)
+        b2 = np.asarray([float(take()) for _ in range(HEAD_COUNT)], dtype=np.float32)
+    else:
+        b2 = float(take())
     if pos != len(tokens):
         raise ValueError("extra tokens after b2")
     return {"w1": w1, "b1": b1, "w2": w2, "b2": np.float32(b2), "output_scale_cp": output_scale_cp}
@@ -1297,8 +1335,22 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
         b3 = np.asarray(0.0, dtype=np.float32)
         w4 = np.asarray([], dtype=np.float32)
         b4 = np.asarray(0.0, dtype=np.float32)
-        hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2})
+        hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2, "b2": b2})
 
+    heads = not has_layer2 and w2.ndim == 2
+    if heads:
+        if (output_scale_cp != OUTPUT_SCALE_CP or not 1 <= activation_scale <= 32768
+                or not 1 <= output_weight_scale <= 32768):
+            raise ValueError("invalid HalfKP material head scales")
+        if not all(np.isfinite(a).all() for a in (w1, b1, w2, b2)):
+            raise ValueError("nonfinite material head model")
+        if (float(np.max(np.abs(w1))) * activation_scale > 32767
+                or float(np.max(np.abs(w2))) * output_weight_scale > 32767):
+            raise ValueError("material head weights exceed int16")
+        b2_scaled = np.rint(b2.astype(np.float64) * activation_scale * output_weight_scale)
+        if (np.max(np.abs(b1.astype(np.float64))) * activation_scale > 2**31 - 1 - MAX_ACTIVE * 32768
+                or np.max(np.abs(b2_scaled)) >= 2**63 - 2 * hidden_size * activation_scale * 32768):
+            raise ValueError("unsafe HalfKP bias")
     w1_q = np.rint(w1 * activation_scale).clip(-32768, 32767).astype(np.int16)
     b1_q = np.rint(b1 * activation_scale).astype(np.int32)
     if has_layer2:
@@ -1346,7 +1398,8 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
             "layer3_size": 0,
         }
     w2_q = np.rint(w2 * output_weight_scale).clip(-32768, 32767).astype(np.int16)
-    b2_q = np.int64(round(float(b2) * activation_scale * output_weight_scale))
+    b2_q = (b2_scaled.astype(np.int64) if heads else
+            np.int64(round(float(b2) * activation_scale * output_weight_scale)))
     return {
         "w1_q": w1_q,
         "b1_q": b1_q,
@@ -1370,7 +1423,12 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
     layer2_size = int(q.get("layer2_size", 0))
     layer3_size = int(q.get("layer3_size", 0))
     with output_path.open("w", encoding="utf-8", newline="\n") as f:
-        if layer3_size > 0:
+        heads = not layer2_size and w2_q.ndim == 2
+        if heads:
+            if w2_q.shape != (HEAD_COUNT, 2 * hidden_size) or np.shape(q["b2_q"]) != (HEAD_COUNT,):
+                raise ValueError("invalid quantised HalfKP material heads")
+            f.write(f"{HEAD_QUANT_HEADER}\n{FEATURE_COUNT} {hidden_size} {HEAD_COUNT} {HEAD_MAPPING}\n")
+        elif layer3_size > 0:
             f.write("SHAKEYBOT_HALFKP_WP_3L_QUANT_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size} {layer2_size} {layer3_size}\n")
         elif layer2_size > 0:
@@ -1394,7 +1452,7 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
         f.write(" ".join(str(int(x)) for x in b1_q))
         f.write("\n")
         f.write("w2_i16\n")
-        if layer2_size > 0:
+        if layer2_size > 0 or heads:
             for row in w2_q:
                 f.write(" ".join(str(int(x)) for x in row))
                 f.write("\n")
@@ -1402,7 +1460,9 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
             f.write(" ".join(str(int(x)) for x in w2_q))
             f.write("\n")
         f.write("b2_i64\n")
-        if layer2_size > 0:
+        if heads:
+            f.write(" ".join(str(int(x)) for x in q["b2_q"]) + "\n")
+        elif layer2_size > 0:
             b2_q = np.asarray(q["b2_q"], dtype=np.int64)
             f.write(" ".join(str(int(x)) for x in b2_q))
             f.write("\n")
@@ -1453,6 +1513,9 @@ def predict_numpy(params: dict[str, np.ndarray], indices: np.ndarray, mask: np.n
         hidden2 = hidden @ params["w2"] + params["b2"]
         hidden2 = np.clip(hidden2, 0.0, 1.0)
         return hidden2 @ params["w3"] + params["b3"]
+    if params["w2"].ndim == 2:
+        heads = material_head_indices(mask)
+        return (hidden @ params["w2"].T + params["b2"])[np.arange(len(mask)), heads]
     return hidden @ params["w2"] + params["b2"]
 
 
@@ -1491,6 +1554,13 @@ def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
         output_q = hidden2_q @ w3_q + b3_q
         denom = float(hidden2_scale * int(q["output_weight_scale"]))
         return np.rint(output_q.astype(np.float64) * float(q["output_scale_cp"]) / denom)
+    if w2_q.ndim == 2:
+        heads = material_head_indices(mask)
+        output_q = (hidden_q @ w2_q.T + q["b2_q"])[np.arange(len(mask)), heads]
+        scale = int(q["activation_scale"]) * int(q["output_weight_scale"])
+        # Engine clamps at 30000 cp and rounds half-centipawns away from zero.
+        magnitude = np.abs(np.clip(output_q, -25 * scale, 25 * scale))
+        return np.sign(output_q) * ((magnitude * 1200 + scale // 2) // scale)
     b2_q = np.int64(q["b2_q"])
     output_q = hidden_q @ w2_q + b2_q
     denom = float(int(q["activation_scale"]) * int(q["output_weight_scale"]))
@@ -1788,7 +1858,8 @@ def command_test_augmentation(_: argparse.Namespace) -> int:
     return 0
 
 
-def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, feature_transformer):
+def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, feature_transformer,
+                       *, material_heads=False):
     """Shared initial weights and White-POV forward pass for both input paths."""
     key = jax.random.PRNGKey(seed)
     key, k1, k2, k3, k4 = jax.random.split(key, 5)
@@ -1818,6 +1889,13 @@ def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, fe
             "b2": jnp.array(0.0, dtype=jnp.float32),
         })
 
+    if material_heads:
+        if layer2_size or layer3_size or not 1 <= hidden_size <= 512:
+            raise ValueError("material heads require a single feature transformer")
+        # Same PRNG keys as E1. Only the initial values are shared.
+        for key in ("w2", "b2"):
+            params[key] = jnp.broadcast_to(params[key], (HEAD_COUNT,) + params[key].shape)
+
     def halfkp_feature_transform_materialized(w1, b1, indices, mask):
         hidden = w1[indices] * mask[..., None]
         return hidden.sum(axis=2) + b1
@@ -1829,7 +1907,7 @@ def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, fe
             hidden = hidden + w1[indices[:, slot]] * active
         return hidden + b1
 
-    def forward(p, indices, mask, stm):
+    def forward(p, indices, mask, stm, *, all_heads=False):
         if feature_transformer == "materialized":
             hidden_by_perspective = halfkp_feature_transform_materialized(p["w1"], p["b1"], indices, mask)
             white = hidden_by_perspective[:, WHITE_PERSPECTIVE, :]
@@ -1859,6 +1937,13 @@ def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, fe
             hidden2 = hidden @ p["w2"] + p["b2"]
             hidden2 = jnp.clip(hidden2, 0.0, 1.0)
             return hidden2 @ p["w3"] + p["b3"]
+        if p["w2"].ndim == 2:
+            scores = hidden @ p["w2"].T + p["b2"]
+            if all_heads:
+                return scores
+            heads = (mask[:, 0].sum(axis=1, dtype=jnp.int32) + 1) // 8
+            # Malformed masks are rejected by the trainer's per-step counts.
+            return scores[jnp.arange(len(mask)), jnp.clip(heads, 0, HEAD_COUNT-1)]
         return hidden @ p["w2"] + p["b2"]
 
     return params, forward

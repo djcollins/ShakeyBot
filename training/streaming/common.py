@@ -21,6 +21,14 @@ def check(ok,message):
 def uses_factorisation(cfg):
     # v1 must remain readable with its original run digest. Older trainers
     # reject v2 before attempting to restore its extra optimiser state.
+    if cfg["version"] == 4:
+        from training import halfkp_train as hp
+        check(cfg.get("output_heads")==hp.HEAD_COUNT and cfg.get("head_mapping")==hp.HEAD_MAPPING
+              and cfg.get("factorisation")==FACTORISATION and "activation" not in cfg,
+              "Unknown C1 mapping or architecture")
+        return True
+    check(not {"output_heads","head_mapping","activation"}.intersection(cfg),
+          "Unexpected output architecture")
     if cfg["version"] == 1:
         check("factorisation" not in cfg, "Unexpected factorisation in a v1 run")
         return False

@@ -19,6 +19,7 @@ from .source import DTYPE,Volume,Encoder,windows
 from .model import Model,batches,fold,shuffle
 from .verify import checkpoint_parameters,reference
 from .__main__ import main
+from .test_heads import MaterialHeads
 
 DATA=(Path(__file__).parents[1]/"tests/golden_valid.csv").read_text().splitlines()[1:]
 CHECK="Q6k/8/8/8/8/8/8/K7 b - - 0 1,29.99"
@@ -234,20 +235,29 @@ class Streaming(unittest.TestCase):
     def test_factorised_validation_and_checkpoint_fallback(self):
         self.validation_recovery(True)
 
-    def validation_recovery(self,factorised):
+    def test_c1_validation_and_checkpoint_fallback(self):
+        self.validation_recovery(True,heads=True)
+
+    def validation_recovery(self,factorised,heads=False):
         path=self.root/"sample.7z"
         fixture(path)
         run=self.root/"saved"
-        def invoke(action):
+        def invoke(action,control=False):
             args=["train",action,"--run-dir",str(run)]
             if action=="start":
                 args+=["--hidden-size","16","--batch-size","64","--window-chunks","1",
-                       "--pause-after-windows","1","--archive",str(path)]
+                       "--pause-after-windows","0" if control else "1","--archive",str(path)]
+                if heads and not control:
+                    args+=["--output-heads","4","--baseline-dir",str(self.root/"e1")]
                 if factorised:
                     args+=["--factorisation",FACTORISATION]
             with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
                 main()
             return json.loads((run/"status.json").read_text())
+        if heads:
+            run=self.root/"e1"
+            self.assertEqual(invoke("start",control=True)["phase"],"complete")
+            run=self.root/"saved"
         self.assertEqual(invoke("start")["phase"],"paused")
         old=json.loads((run/"checkpoint-1.json").read_text())
         # Simulate a crash in validation. First validation window is durable.
@@ -269,6 +279,9 @@ class Streaming(unittest.TestCase):
                 invoke("resume")
         val=json.loads((run/"validation.json").read_text())
         self.assertGreater(val["cursor"],0)
+        if heads:
+            self.assertEqual(val["counts"],val["e1"]["counts"])
+            self.assertGreater(sum(val["comparison"]["groups"]["heads"]["rows"]),0)
         # A validation-only restart must not take another optimizer step.
         with patch.object(coordinator.Model,"train",side_effect=AssertionError("retrained")):
             self.assertEqual(invoke("resume")["phase"],"complete")
@@ -296,7 +309,10 @@ class Streaming(unittest.TestCase):
     def test_factorised_two_volume_gpu_resume(self):
         self.gpu_resume(True)
 
-    def gpu_resume(self,factorised):
+    def test_c1_two_volume_gpu_resume(self):
+        self.gpu_resume(True,heads=True)
+
+    def gpu_resume(self,factorised,heads=False):
         paths=[self.root/f"v{i}.7z" for i in (1,2)]
         for i,path in enumerate(paths,1):
             fixture(path,i)
@@ -306,11 +322,23 @@ class Streaming(unittest.TestCase):
             if action=="start":
                 args+=["--hidden-size","16","--batch-size","64","--window-chunks","1",
                        "--archive",str(paths[0]),"--archive",str(paths[1])]
+                if heads and name!="e1":
+                    args+=["--output-heads","4","--baseline-dir",str(self.root/"e1")]
                 if factorised:
                     args+=["--factorisation",FACTORISATION]
             with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
                 main()
             return json.loads((root/"status.json").read_text())
+        if heads:
+            self.assertEqual(invoke("e1","start")["phase"],"complete")
+            e1=json.loads((self.root/"e1/result.json").read_text())
+            # Reject a damaged frozen payload before the first GPU update.
+            ref=next(p for p in (self.root/"e1").glob("checkpoint-?.npz") if sha(p)==e1["checkpoint"])
+            payload=ref.read_bytes()
+            ref.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError,"Damaged frozen checkpoint"):
+                invoke("wrong-checkpoint","start")
+            ref.write_bytes(payload)
         self.assertEqual(invoke("full","start")["phase"],"complete")
         self.assertEqual(invoke("restart","start",2)["phase"],"paused")
         self.assertEqual(invoke("restart","resume")["phase"],"complete")
@@ -323,6 +351,15 @@ class Streaming(unittest.TestCase):
             cp=next(p for p in root.glob("checkpoint-?.npz") if sha(p)==run["checkpoint"])
             cfg=json.loads((root/"run.json").read_text())
             self.assertEqual(uses_factorisation(cfg),factorised)
+            if heads:
+                self.assertEqual(cfg["version"],4)
+                self.assertAlmostEqual(e1["mae_cp"],run["e1_mae_cp"],places=4)
+                self.assertEqual(sum(run["trained_per_head"].values()),run["totals"]["train"])
+                self.assertEqual(run["comparison"]["checkpoint"],e1["checkpoint"])
+                if name=="full":
+                    distribution=run["trained_per_head"]
+                else:
+                    self.assertEqual(distribution,run["trained_per_head"])
             with np.load(cp,allow_pickle=False) as state:
                 params=checkpoint_parameters(state,cfg,run)
                 if factorised:
