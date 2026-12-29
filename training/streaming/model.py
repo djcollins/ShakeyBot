@@ -6,8 +6,27 @@ import os
 import numpy as np
 
 from training import halfkp_train as hp
-from .common import atomic, check, save, sha
+from .common import atomic, check, save, sha, uses_factorisation
 from .source import DTYPE
+
+
+# HalfKP index = 640 * own_king_square + 64 * relative_piece + piece_square.
+# Use the same table after orientation for White and Black. Form one table
+# before the sparse gather, never a second [batch, 2, 30, hidden] tensor.
+PIECE_SQUARES = hp.FEATURE_COUNT // 64
+
+
+def fold(params):
+    """Merge the training-only table in float32. Works with NumPy and JAX."""
+    if "psqt" not in params:
+        return params
+    plain = params.copy()
+    shared = plain.pop("psqt")
+    residual = plain["w1"]
+    check(shared.shape == (PIECE_SQUARES, residual.shape[1]) and
+          residual.shape[0] == hp.FEATURE_COUNT, "Invalid HalfKP factor dimensions")
+    plain["w1"] = (residual.reshape(64, *shared.shape) + shared).reshape(residual.shape)
+    return plain
 
 
 def shuffle(rows,seed,volume,window_start):
@@ -54,7 +73,14 @@ class Model:
         self.device=jax.devices()[0]
         check(self.device.platform=="gpu","CUDA device required. Check WSL JAX configuration.")
         self.batch=cfg["batch"]
-        self.params,forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized")
+        self.factorised=uses_factorisation(cfg)
+        self.params,plain_forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized")
+        if self.factorised:
+            # Preserve the control's random keys and effective initial weights.
+            self.params["psqt"]=jnp.zeros((PIECE_SQUARES,cfg["hidden"]),dtype=jnp.float32)
+
+        def forward(p,i,m,s):
+            return plain_forward(fold(p),i,m,s)
         # Match Optax's schedule-based optimizer state, including its step counter.
         tx=optax.adamw(lambda step: jnp.asarray(cfg["lr"],jnp.float32),
                        weight_decay=cfg["weight_decay"])
@@ -71,6 +97,7 @@ class Model:
             return optax.apply_updates(p,updates),opt,value
         self.step=jax.jit(step,donate_argnums=(0,1))
         self.predict=jax.jit(forward)
+        self.predict_plain=jax.jit(plain_forward)
 
     def inputs(self,data):
         if len(data)<self.batch:
@@ -127,11 +154,22 @@ class Model:
         leaves=self.jax.tree_util.tree_leaves(tree)
         check(all(np.isfinite(x).all() for x in leaves),"Invalid model or Adam state")
         with atomic(path) as stream:
-            np.savez(stream,*leaves,metadata=json.dumps(meta,allow_nan=False),carry=self.carry)
+            if self.factorised:
+                # Named parameter arrays let the verifier read a frozen model
+                # without depending on the optimiser or the JAX flatten order.
+                meta["optimizer_paths"]=self.optimizer_paths()
+                np.savez(stream,*self.jax.tree_util.tree_leaves(tree[1]),**tree[0],
+                         metadata=json.dumps(meta,allow_nan=False),carry=self.carry)
+            else:
+                np.savez(stream,*leaves,metadata=json.dumps(meta,allow_nan=False),carry=self.carry)
         ref=dict(generation=meta["generation"],sha256=sha(path),run=run_id)
         save(path.with_suffix(".json"),ref)
         state["generation"]=meta["generation"]
         return ref["sha256"]
+
+    def optimizer_paths(self):
+        util=self.jax.tree_util
+        return [util.keystr(path) for path,_ in util.tree_leaves_with_path(self.opt)]
 
     def restore(self,root,run_id):
         refs=[]
@@ -147,9 +185,17 @@ class Model:
                 meta=json.loads(str(cp["metadata"]))
                 check(meta["generation"]==generation and meta.pop("run")==run_id,
                       "Checkpoint generation or settings mismatch")
+                if self.factorised:
+                    paths=self.optimizer_paths()
+                    check(meta.pop("optimizer_paths",None)==paths,"Incompatible optimizer layout")
+                    # JAX flattens a plain dict by sorted key, then the Optax tuple.
+                    names=sorted(self.params)+[f"arr_{i}" for i in range(len(paths))]
+                else:
+                    names=[f"arr_{i}" for i in range(len(leaves))]
+                check(set(cp.files)==set(names)|{"metadata","carry"},"Unexpected checkpoint tensors")
                 restored=[]
-                for n,expected in enumerate(leaves):
-                    a=cp[f"arr_{n}"]
+                for name,expected in zip(names,leaves,strict=True):
+                    a=cp[name]
                     check(a.shape==expected.shape and a.dtype==expected.dtype,"Incompatible optimizer state")
                     restored.append(self.jax.device_put(a))
                 self.params,self.opt=self.jax.tree_util.tree_unflatten(tree,restored)
@@ -163,7 +209,9 @@ class Model:
 
     def export(self,root,sample):
         tmp=root/"halfkp_model.txt.part"
-        hp.export_model(self.jax.device_get(self.params),tmp,1200.)
+        effective=fold(self.jax.device_get(self.params))
+        check(np.isfinite(effective["w1"]).all(),"Nonfinite folded HalfKP weights")
+        hp.export_model(effective,tmp,1200.)
         # Parse the float export one row at a time. Splitting all 21M text
         # tokens into Python objects would overwhelm the streaming budget.
         loaded={}
@@ -179,7 +227,7 @@ class Model:
                     values=np.fromstring(f.readline(),dtype=np.float32,sep=" ")
                     check(values.shape==row.shape,"Short export tensor")
                     row[:]=values
-                check(np.array_equal(dest,np.asarray(self.params[name])),f"Export changed {name}")
+                check(np.array_equal(dest,effective[name]),f"Export changed {name}")
                 loaded[name]=dest
             check(not f.read().strip(),"Unexpected export data")
         sample=sample[:16]
@@ -188,9 +236,9 @@ class Model:
         # NumPy comparison, match float32 accumulation rather than CUDA's default.
         expected=np.asarray(self.predict(self.params,i,m,s))[:len(sample)]
         reloaded=self.jax.device_put(loaded)
-        np.testing.assert_array_equal(np.asarray(self.predict(reloaded,i,m,s))[:len(sample)],expected)
+        np.testing.assert_array_equal(np.asarray(self.predict_plain(reloaded,i,m,s))[:len(sample)],expected)
         with self.jax.default_matmul_precision("highest"):
-            full_precision=np.asarray(self.predict(reloaded,i,m,s))[:len(sample)]
+            full_precision=np.asarray(self.predict_plain(reloaded,i,m,s))[:len(sample)]
         actual=hp.predict_numpy(loaded,sample["i"],sample["m"],sample["s"])
         np.testing.assert_allclose(actual,full_precision,rtol=1e-4,atol=2e-5)
         print(f"Export verified. Max default GPU vs FP32 difference: {1200*np.max(np.abs(expected-actual)):.5f} cp",flush=True)

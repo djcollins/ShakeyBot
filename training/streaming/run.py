@@ -179,6 +179,12 @@ def execute(root,cfg,args,report,stop):
     if stop.exists() or totals is None:
         report("paused",stage="audit")
         return
+    control=cfg.get("baseline")
+    if control:
+        steps=(totals["train"]+cfg["batch"]-1)//cfg["batch"]
+        check(totals==control["totals"] and steps==control["step"],
+              "Audit counts or expected updates differ from baseline")
+        report("baseline_matched",run=control["run"],expected_updates=steps)
     if args.action=="audit":
         report("ready",**totals)
         return
@@ -192,6 +198,8 @@ def execute(root,cfg,args,report,stop):
             report("paused",stage=state["phase"],step=state["step"],trained=state["trained"])
             return
     check(state["phase"]=="validate" and state["trained"]==totals["train"],"Invalid frozen model")
+    if control:
+        check(state["step"]==control["step"],"Update count differs from baseline")
     metrics=validate(root,volumes,cfg,run_id,model,checksum,report,stop,args.save_seconds,totals)
     if metrics is None:
         report("paused",stage="validation",step=state["step"])

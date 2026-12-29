@@ -10,11 +10,23 @@ DATA=Path(os.getenv("SHAKEYBOT_DATA",Path.home()/"ShakeyBotData"))
 DEFAULT_INPUT=DATA/"output/lichess-depth4/archives"
 DEFAULT_RUN=WORK/"checkpoints/stream"
 MIB=1024**2
+FACTORISATION="psqt-v1"
 
 
 def check(ok,message):
     if not ok:
         raise ValueError(message)
+
+
+def uses_factorisation(cfg):
+    # v1 must remain readable with its original run digest. Older trainers
+    # reject v2 before attempting to restore its extra optimiser state.
+    if cfg["version"] == 1:
+        check("factorisation" not in cfg, "Unexpected factorisation in a v1 run")
+        return False
+    check(cfg["version"] == 2 and cfg.get("factorisation") == FACTORISATION,
+          "Unknown run version or factorisation")
+    return True
 
 
 def sha(path):

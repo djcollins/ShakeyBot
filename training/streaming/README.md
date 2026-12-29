@@ -26,6 +26,48 @@ For a specific order, repeat `--archive` on start. An optional audit can precede
 
 Use disjoint input volumes within a run. The verification command compares the frozen parameters against the engine's float HalfKP loader. It leaves the active engine model unchanged.
 
+## E1 · Training-time HalfKP factorisation
+
+The default trainer still writes version 1 runs. Opt into E1 with
+`--factorisation psqt-v1` on `start` or `audit`. Use a fresh output directory.
+For example, from PowerShell with a single archive and a completed control run
+in `out/control`, check the configuration first.
+
+```powershell
+$e1 = @('--archive', 'out/archives/lichess-d4-00001.7z', '--run-dir', 'out/e1', '--factorisation', 'psqt-v1', '--baseline-dir', 'out/control')
+.\training\wsl.cmd train start @e1 --dry-run
+.\training\wsl.cmd train start @e1
+```
+
+The dry run checks settings and checksum sidecars without opening the archives
+or creating a run. The optional `--baseline-dir` reads the control's `run.json`
+and `result.json`. Only archive locations, the run format and factorisation may
+differ. The actual run verifies archive contents, compares every audit count
+and expected update count before training, then checks the final update count.
+The copied control values stay in the run configuration across restarts.
+
+Each of the 64 king squares has 640 HalfKP features. E1 adds one shared
+640 × H table to every king block in the first layer. Both perspectives use
+the same table after orientation. The table starts at zero so the seeded
+initial predictions match the control. AdamW updates both the original weights
+and the shared weights. Version 2 checkpoints store them separately with both
+sets of optimiser moments. Resume with just the run directory.
+
+```powershell
+.\training\wsl.cmd train resume --run-dir out/e1
+```
+
+The final export merges the tables in float32. Quantise this merged file once
+using the existing tool. It uses the standard White-POV model format and the
+same engine executable. The verification command compares the C++ evaluation
+against independently indexed checkpoint weights. It reports activation
+saturation and estimates default int16 rounding error on the same positions.
+
+```bash
+bash training/wsl.sh train verify --run-dir out/e1
+python training/halfkp_train.py quantize --input out/e1/halfkp_model.txt --output out/e1/halfkp_quant.txt
+```
+
 ## Data and model
 
 - Inputs are corrected 7-Zip volumes with SHA-256 sidecars and producer provenance. Each solid group is read into bounded RAM and checked for size, order, CRC, member digest and decompressor success before release. The archive reader has a 512 MiB limit per uncompressed group. No CSV extraction directory is needed.

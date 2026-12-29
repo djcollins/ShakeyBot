@@ -14,9 +14,10 @@ import py7zr
 
 from training import dataset_contract as dc
 from training import halfkp_train as hp
-from .common import WORK,save,sha
+from .common import WORK,save,sha,uses_factorisation,FACTORISATION
 from .source import DTYPE,Volume,Encoder,windows
-from .model import batches,shuffle
+from .model import Model,batches,fold,shuffle
+from .verify import checkpoint_parameters,reference
 from .__main__ import main
 
 DATA=(Path(__file__).parents[1]/"tests/golden_valid.csv").read_text().splitlines()[1:]
@@ -154,7 +155,86 @@ class Streaming(unittest.TestCase):
         self.assertEqual(actual,expected)
         self.assertEqual(len(carry),0)
 
+    def test_factorisation_index_and_gradient(self):
+        import jax
+        import jax.numpy as jnp
+        # Exercise both endpoints of every king block, a repeated feature,
+        # and a masked padding row. Gradients for a shared row must sum.
+        ids=np.array([[hp.halfkp_index(k,0,0,0),hp.halfkp_index(k,63,4,1),
+                       hp.halfkp_index(k,0,0,0),1] for k in range(64)])
+        p=dict(w1=jnp.zeros((40960,2)),psqt=jnp.arange(1280,dtype=jnp.float32).reshape(640,2))
+        w=fold(p)["w1"]
+        np.testing.assert_array_equal(w[ids],p["psqt"][ids%640])
+        mask=jnp.array([1,1,1,0])
+        grad=jax.grad(lambda q:(fold(q)["w1"][ids]*mask[None,:,None]).sum())(p)
+        np.testing.assert_array_equal(grad["psqt"],grad["w1"].reshape(64,640,2).sum(0))
+        np.testing.assert_array_equal(grad["psqt"][[0,1,639],0],[128,0,64])
+
+    def test_factorised_initialisation_and_reference(self):
+        cfg=dict(version=1,batch=32,hidden=16,seed=1,lr=.001,weight_decay=1e-5,huber=.1)
+        plain=Model(cfg)
+        candidate=Model(dict(cfg,version=2,factorisation=FACTORISATION))
+        for name,value in plain.params.items():
+            np.testing.assert_array_equal(value,fold(candidate.params)[name])
+        rows=DATA+[CHECK]
+        raw=("\n".join(rows)+"\n").encode()
+        _,examples,_=Encoder(1)(("test",0,len(rows),raw,bytes(len(rows))))
+        self.assertEqual(set(examples["s"]),{0,1})
+        i,m,s,_=candidate.inputs(examples[:32])
+        np.testing.assert_array_equal(plain.predict(plain.params,i,m,s),
+                                      candidate.predict(candidate.params,i,m,s))
+        candidate.train(examples,np.arange(len(examples)),True)
+        trained=candidate.jax.device_get(candidate.params)
+        self.assertTrue(np.any(trained["psqt"]!=0))
+        inputs=tuple(examples[k] for k in ("i","m","s"))
+        np.testing.assert_allclose(reference(trained,*inputs),
+                                   hp.predict_numpy(fold(trained),*inputs),atol=1e-6)
+        self.assertIn("psqt",trained)
+        self.assertNotIn("psqt",fold(trained))
+
+    def test_control_guard(self):
+        archive=self.root/"sample.7z"
+        fixture(archive)
+        with self.assertRaises(ValueError):
+            uses_factorisation(dict(version=1,factorisation=FACTORISATION))
+        with self.assertRaises(ValueError):
+            uses_factorisation(dict(version=2,factorisation="unknown"))
+        def invoke(name,*extra):
+            args=["train","audit","--archive",str(archive),"--run-dir",str(self.root/name),*extra]
+            with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
+                main()
+        invoke("control")
+        control=self.root/"control"
+        cfg=json.loads((control/"run.json").read_text())
+        self.assertEqual(cfg["version"],1)
+        self.assertNotIn("factorisation",cfg)
+        audit=json.loads((control/"audit-00000.json").read_text())
+        totals=audit["totals"]
+        args=["--factorisation",FACTORISATION,"--baseline-dir",str(control)]
+        result=dict(epoch=1,run=audit["run"],totals=totals,step=1)
+        save(control/"result.json",result)
+        dry=["train","start","--dry-run","--run-dir",str(self.root/"dry"),"--archive",str(archive),*args]
+        with patch("sys.argv",dry),contextlib.redirect_stdout(io.StringIO()) as output:
+            main()
+        self.assertEqual(json.loads(output.getvalue())["config"]["baseline"]["run"],audit["run"])
+        self.assertFalse((self.root/"dry").exists())
+        invoke("matched",*args)
+        with self.assertRaisesRegex(ValueError,"Settings or archives"):
+            invoke("wrong-seed",*args,"--seed","2")
+        for field in ("step","totals"):
+            altered=dict(result)
+            altered[field]=2 if field=="step" else dict(totals,checks=-1)
+            save(control/"result.json",altered)
+            with self.assertRaisesRegex(ValueError,"Audit counts"):
+                invoke("wrong-"+field,*args)
+
     def test_interrupted_validation_and_checkpoint_fallback(self):
+        self.validation_recovery(False)
+
+    def test_factorised_validation_and_checkpoint_fallback(self):
+        self.validation_recovery(True)
+
+    def validation_recovery(self,factorised):
         path=self.root/"sample.7z"
         fixture(path)
         run=self.root/"saved"
@@ -163,6 +243,8 @@ class Streaming(unittest.TestCase):
             if action=="start":
                 args+=["--hidden-size","16","--batch-size","64","--window-chunks","1",
                        "--pause-after-windows","1","--archive",str(path)]
+                if factorised:
+                    args+=["--factorisation",FACTORISATION]
             with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
                 main()
             return json.loads((run/"status.json").read_text())
@@ -209,6 +291,12 @@ class Streaming(unittest.TestCase):
             next(windows(v,dict(window=1,workers=2),1))
 
     def test_two_volume_gpu_resume(self):
+        self.gpu_resume(False)
+
+    def test_factorised_two_volume_gpu_resume(self):
+        self.gpu_resume(True)
+
+    def gpu_resume(self,factorised):
         paths=[self.root/f"v{i}.7z" for i in (1,2)]
         for i,path in enumerate(paths,1):
             fixture(path,i)
@@ -218,6 +306,8 @@ class Streaming(unittest.TestCase):
             if action=="start":
                 args+=["--hidden-size","16","--batch-size","64","--window-chunks","1",
                        "--archive",str(paths[0]),"--archive",str(paths[1])]
+                if factorised:
+                    args+=["--factorisation",FACTORISATION]
             with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
                 main()
             return json.loads((root/"status.json").read_text())
@@ -231,14 +321,22 @@ class Streaming(unittest.TestCase):
             self.assertEqual(run["step"],(run["totals"]["train"]+63)//64)
             self.assertEqual(sum(m["rows"] for m in run["material"].values()),run["totals"]["validation"])
             cp=next(p for p in root.glob("checkpoint-?.npz") if sha(p)==run["checkpoint"])
+            cfg=json.loads((root/"run.json").read_text())
+            self.assertEqual(uses_factorisation(cfg),factorised)
             with np.load(cp,allow_pickle=False) as state:
+                params=checkpoint_parameters(state,cfg,run)
+                if factorised:
+                    self.assertTrue(np.any(params["psqt"]!=0))
+                    self.assertNotIn("psqt",fold(params))
+                weights={k:state[k] for k in state.files if k not in ("metadata","carry")}
                 if name=="full":
-                    reference=[state[k] for k in state.files if k.startswith("arr_")]
+                    expected=weights
                     ref_step=run["step"]
                 else:
                     self.assertEqual(ref_step,run["step"])
-                    for i,leaf in enumerate(reference):
-                        np.testing.assert_allclose(leaf,state[f"arr_{i}"],rtol=1e-5,atol=1e-6)
+                    self.assertEqual(set(weights),set(expected))
+                    for key,leaf in expected.items():
+                        np.testing.assert_allclose(leaf,weights[key],rtol=1e-5,atol=1e-6)
         self.assertEqual(invoke("restart","resume")["phase"],"complete")
 
 

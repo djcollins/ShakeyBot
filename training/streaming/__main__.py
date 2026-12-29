@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from .common import DEFAULT_INPUT, DEFAULT_RUN, check, exclusive, save
+from .common import DEFAULT_INPUT, DEFAULT_RUN, FACTORISATION, check, exclusive, save, uses_factorisation
 
 
 def resources():
@@ -44,11 +44,25 @@ def initial(args):
     check(1 <= args.workers <= 20, "Use 1 to 20 worker threads")
     check(1 <= args.batch_size <= 65536 and 1 <= args.hidden_size <= 512, "Invalid batch or hidden size")
     check(1 <= args.window_chunks <= 32 and 0 <= args.seed < 2**32, "Invalid window size or seed")
-    return dict(version=1, ledger=ledger, workers=args.workers, batch=args.batch_size,
+    cfg = dict(version=1, ledger=ledger, workers=args.workers, batch=args.batch_size,
                 hidden=args.hidden_size, seed=args.seed, chunk=10000, window=args.window_chunks,
                 cap=4, validation_permille=50, augment=["colour","horizontal_if_no_castling"],
                 clip_cp=1200, lr=.001, optimizer="adamw", weight_decay=1e-5, huber=.1,
                 model="halfkp_wp", shuffle="PCG64-volume-window-v1")
+    if args.factorisation:
+        cfg.update(version=2, factorisation=args.factorisation)
+    if args.baseline_dir:
+        control=json.loads((args.baseline_dir/"run.json").read_text())
+        result=json.loads((args.baseline_dir/"result.json").read_text())
+        check(not uses_factorisation(control) and result["epoch"]==1,
+              "Expected a completed, unfactorised one-epoch baseline")
+        # Allow relocating the archives without changing their content or order.
+        def comparable(settings):
+            return dict(settings, ledger=[a["sha256"] for a in settings["ledger"]])
+        expected=dict(control,version=2,factorisation=FACTORISATION)
+        check(comparable(cfg)==comparable(expected),"Settings or archives differ from baseline")
+        cfg["baseline"]=dict(run=result["run"],totals=result["totals"],step=result["step"])
+    return cfg
 
 
 def main():
@@ -61,11 +75,27 @@ def main():
     p.add_argument("--hidden-size",type=int,default=512)
     p.add_argument("--window-chunks",type=int,default=25)
     p.add_argument("--seed",type=int,default=1)
+    p.add_argument("--factorisation", choices=[FACTORISATION],
+                   help="Train shared piece-square weights and merge them on export (start/audit only)")
+    p.add_argument("--baseline-dir", type=Path,
+                   help="Check settings, archive hashes, counts and updates against a completed control")
+    p.add_argument("--dry-run",action="store_true",
+                   help="Check start settings and checksum sidecars without reading volumes or creating a run")
     p.add_argument("--save-seconds",type=int,default=300)
     p.add_argument("--pause-after-windows",type=int,default=0,help="Controlled interruption for recovery checks")
     p.add_argument("--watch",action="store_true",help="Follow status updates until training stops")
     args=p.parse_args()
+    if args.factorisation and args.action not in ("start","audit"):
+        p.error("Factorisation is set at start or audit. Resume uses the saved run settings.")
+    if args.baseline_dir and not args.factorisation:
+        p.error("--baseline-dir requires --factorisation on start or audit")
     root=args.run_dir.expanduser().resolve()
+    if args.dry_run:
+        if args.action!="start":
+            p.error("--dry-run is only valid with start")
+        check(not root.exists() or not any(root.iterdir()),"Choose an empty run directory")
+        print(json.dumps(dict(run_dir=str(root),config=initial(args)),indent=2))
+        return
     cfg_path=root/"run.json"
     status=root/"status.json"
     stop=root/"pause.request"
@@ -99,7 +129,7 @@ def main():
         if args.action=="resume":
             check(not args.archive,"Resume uses the original archive list.")
             cfg=json.loads(cfg_path.read_text())
-            check(cfg["version"]==1,"Unknown run version")
+            uses_factorisation(cfg)
         else:
             check(not cfg_path.exists() and not any(f.name!=".lock" for f in root.iterdir()),
                   "Run already exists. Use resume or choose a new --run-dir.")
