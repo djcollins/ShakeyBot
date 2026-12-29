@@ -1,0 +1,9 @@
+{
+  "dataset_id": "shakeybot-golden-v1",
+  "producer": "ShakeyBot correctness suite",
+  "engine": "synthetic",
+  "engine_version": "contract-v1",
+  "label_method": "hand-authored White-POV evaluations in pawns",
+  "selection_method": "legality, symmetry, split, clipping, and material edge cases",
+  "mate_score_conversion": "not applicable; no mate labels"
+}

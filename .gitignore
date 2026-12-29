@@ -1,6 +1,6 @@
 # ShakeyBot public repo ignore policy
 # Keep source, headers, build scripts, docs, and external source deps.
-# Ignore local binaries, benchmark notes, training workflows, datasets, shards, models, and scratch files.
+# Ignore local binaries, benchmark notes, datasets, shards, models, and scratch files.
 
 # Build outputs
 build/
@@ -53,9 +53,10 @@ __pycache__/
 !docs/**/*.md
 !README.md
 
-# Training and data-generation artifacts are not part of the public engine repo.
-training/
+# training/.gitignore lists the public trainer sources and test fixtures.
 Training_resources/
+*.ipynb
+.ipynb_checkpoints/
 
 # Datasets, shards, archives, and generated numeric artifacts
 *.csv

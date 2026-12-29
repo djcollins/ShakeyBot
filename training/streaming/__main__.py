@@ -1,0 +1,136 @@
+"""Control the local one-epoch GPU trainer. Never generate labels in this process."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import resource
+import shutil
+import subprocess
+import sys
+import time
+
+from .common import DEFAULT_INPUT, DEFAULT_RUN, check, exclusive, save
+
+
+def resources():
+    event=dict(peak_rss_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1))
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            event["wsl_free_mib"]=int(line.split()[1])//1024
+    cli=shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi"
+    try:
+        result=subprocess.check_output([cli,"--query-gpu=memory.used,utilization.gpu,temperature.gpu",
+                                        "--format=csv,noheader,nounits","-i","0"],
+                                       text=True,timeout=2,stderr=subprocess.DEVNULL,start_new_session=True)
+        for key,val in zip(("device_used_mib","gpu_percent","gpu_c"),result.split(",")):
+            if val.strip().isdigit():
+                event[key]=int(val)
+    except (OSError,subprocess.SubprocessError):
+        pass
+    return event
+
+
+def initial(args):
+    paths = args.archive or sorted(DEFAULT_INPUT.glob("lichess-d4-*.7z"))
+    check(paths, "No sealed volumes. Staged positions stay outside training.")
+    ledger = []
+    for p in paths:
+        path = p.resolve(strict=True)
+        ref = path.with_suffix(".7z.sha256").read_text().split()[0]
+        check(path.suffix == ".7z" and len(ref)==64 and ref not in {a["sha256"] for a in ledger},
+              "Expected distinct .7z archives with SHA-256 sidecars")
+        ledger.append(dict(path=str(path),sha256=ref))
+    check(1 <= args.workers <= 20, "Use 1 to 20 worker threads")
+    check(1 <= args.batch_size <= 65536 and 1 <= args.hidden_size <= 512, "Invalid batch or hidden size")
+    check(1 <= args.window_chunks <= 32 and 0 <= args.seed < 2**32, "Invalid window size or seed")
+    return dict(version=1, ledger=ledger, workers=args.workers, batch=args.batch_size,
+                hidden=args.hidden_size, seed=args.seed, chunk=10000, window=args.window_chunks,
+                cap=4, validation_permille=50, augment=["colour","horizontal_if_no_castling"],
+                clip_cp=1200, lr=.001, optimizer="adamw", weight_decay=1e-5, huber=.1,
+                model="halfkp_wp", shuffle="PCG64-volume-window-v1")
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action",choices=["start","resume","status","stop","audit"],nargs="?",default="status")
+    p.add_argument("--run-dir",type=Path,default=DEFAULT_RUN)
+    p.add_argument("--archive",type=Path,action="append",help="One corrected .7z, repeat in training order")
+    p.add_argument("--workers",type=int,default=20)
+    p.add_argument("--batch-size",type=int,default=65536)
+    p.add_argument("--hidden-size",type=int,default=512)
+    p.add_argument("--window-chunks",type=int,default=25)
+    p.add_argument("--seed",type=int,default=1)
+    p.add_argument("--save-seconds",type=int,default=300)
+    p.add_argument("--pause-after-windows",type=int,default=0,help="Controlled interruption for recovery checks")
+    p.add_argument("--watch",action="store_true",help="Follow status updates until training stops")
+    args=p.parse_args()
+    root=args.run_dir.expanduser().resolve()
+    cfg_path=root/"run.json"
+    status=root/"status.json"
+    stop=root/"pause.request"
+    if args.action=="status":
+        print(root)
+        if not status.exists():
+            print("No training status yet.")
+            return
+        previous=None
+        while True:
+            event=json.loads(status.read_text())
+            if previous!=event:
+                print(json.dumps(event,indent=2),flush=True)
+                previous=event
+            if not args.watch or event["phase"] in ("complete","failed","paused","ready"):
+                break
+            try:
+                with exclusive(root):
+                    print("No active controller. Last saved status shown.")
+                    break
+            except RuntimeError:
+                time.sleep(1)
+        return
+    if args.action=="stop":
+        check(cfg_path.exists(),"Unknown run")
+        stop.touch()
+        print("Pause requested at the next safe boundary.")
+        return
+    check(args.save_seconds>0 and args.pause_after_windows>=0,"Invalid checkpoint limits")
+    with exclusive(root):
+        if args.action=="resume":
+            check(not args.archive,"Resume uses the original archive list.")
+            cfg=json.loads(cfg_path.read_text())
+            check(cfg["version"]==1,"Unknown run version")
+        else:
+            check(not cfg_path.exists() and not any(f.name!=".lock" for f in root.iterdir()),
+                  "Run already exists. Use resume or choose a new --run-dir.")
+            cfg=initial(args)
+            save(cfg_path,cfg)
+        stop.unlink(missing_ok=True)
+        def request_pause(*_):
+            stop.touch()
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            signal.signal(sig,request_pause)
+        last_sample=-100.0
+        def report(phase,**fields):
+            nonlocal last_sample
+            if time.monotonic()-last_sample>=15 or phase in ("checkpoint","complete"):
+                fields.update(resources())
+                last_sample=time.monotonic()
+            event=dict(phase=phase,pid=os.getpid(),utc=time.time(),**fields)
+            save(status,event)
+            with (root/"events.jsonl").open("a") as f:
+                print(json.dumps(event,allow_nan=False),file=f)
+            print(phase,fields,flush=True)
+        try:
+            from .run import execute
+            execute(root,cfg,args,report,stop)
+        except Exception as e:
+            report("failed",error=str(e))
+            raise
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except (OSError,ValueError,RuntimeError) as e:
+        sys.exit(str(e))

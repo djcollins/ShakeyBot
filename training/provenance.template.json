@@ -1,0 +1,12 @@
+{
+  "dataset_id": "replace-with-stable-dataset-name-and-version",
+  "producer": "person, project, or generator repository",
+  "engine": "evaluation engine name",
+  "engine_version": "exact version, commit, and model if applicable",
+  "label_method": "search depth/nodes/time or static-evaluation method; state White-POV pawn conversion",
+  "selection_method": "how games and positions were sampled, filtered, and balanced",
+  "mate_score_conversion": "finite White-POV pawn conversion, or state that mate-labelled rows were excluded",
+  "generator_command": "exact command/configuration used to generate rows",
+  "source_games": "dataset names, versions, date ranges, and identifiers",
+  "notes": "known limitations and any transformations before audit"
+}

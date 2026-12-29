@@ -1,0 +1,4 @@
+numpy>=1.26
+optax>=0.2
+python-chess>=1.999
+py7zr==1.1.5

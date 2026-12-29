@@ -1,0 +1,66 @@
+{
+  "valid": [
+    {
+      "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+      "raw_pawns": 0.0,
+      "bucket": 508
+    },
+    {
+      "fen": "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1",
+      "raw_pawns": 9.25,
+      "bucket": 288
+    },
+    {
+      "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+      "raw_pawns": 0.15,
+      "bucket": 20
+    },
+    {
+      "fen": "8/8/8/8/8/4k3/4P3/4K3 w - - 0 1",
+      "raw_pawns": 1.5,
+      "bucket": 429
+    },
+    {
+      "fen": "k3r3/8/8/8/8/8/8/4K3 w - - 0 1",
+      "raw_pawns": -5.0,
+      "bucket": 205
+    }
+  ],
+  "invalid": [
+    {
+      "fen": "8/8/8/8/8/8/8/4K3 w - - 0 1",
+      "raw_pawns": 0.0,
+      "error": "exactly one king"
+    },
+    {
+      "fen": "8/8/8/8/8/8/4k3/4K3 w - - 0 1",
+      "raw_pawns": 0.0,
+      "error": "adjacent"
+    },
+    {
+      "fen": "P3k3/8/8/8/8/8/8/4K3 w - - 0 1",
+      "raw_pawns": 1.0,
+      "error": "first or eighth"
+    },
+    {
+      "fen": "4k3/8/8/8/8/8/8/4K3 w K - 0 1",
+      "raw_pawns": 0.0,
+      "error": "castling rights"
+    },
+    {
+      "fen": "4k3/8/8/8/8/8/8/4K3 w - e6 0 1",
+      "raw_pawns": 0.0,
+      "error": "double-moved pawn"
+    },
+    {
+      "fen": "4k3/8/8/8/8/8/4R3/4K3 w - - 0 1",
+      "raw_pawns": 5.0,
+      "error": "side not to move"
+    },
+    {
+      "fen": "4k3/8/8/8/8/8/8/4K3 w - - 0",
+      "raw_pawns": 0.0,
+      "error": "exactly six fields"
+    }
+  ]
+}

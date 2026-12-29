@@ -22,6 +22,7 @@ Release assets are available for Windows x64 and Linux x64 in baseline, runtime-
 - `external/chess.hpp` - chess move generation/types dependency
 - `models/` - release-model notes; model files are shipped in release assets
 - `docs/` - architecture notes and benchmark helper
+- [training/](training/README.md) - local HalfKP training, validation and quantization
 - `Makefile` - cross-platform build (Windows + Linux)
 
 ## Build

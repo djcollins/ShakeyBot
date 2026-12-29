@@ -1,0 +1,246 @@
+"""Offline archive, native encoder, deterministic replay and real GPU regression tests."""
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+import numpy as np
+import py7zr
+
+from training import dataset_contract as dc
+from training import halfkp_train as hp
+from .common import WORK,save,sha
+from .source import DTYPE,Volume,Encoder,windows
+from .model import batches,shuffle
+from .__main__ import main
+
+DATA=(Path(__file__).parents[1]/"tests/golden_valid.csv").read_text().splitlines()[1:]
+CHECK="Q6k/8/8/8/8/8/8/K7 b - - 0 1,29.99"
+
+
+def fixture(path,number=1,legacy=False):
+    # Add representative legal rows until both deterministic splits are populated.
+    import chess
+    import random
+    rng=random.Random(number)
+    board=chess.Board()
+    rows=[CHECK]*3
+    for _ in range(240):
+        if board.is_game_over():
+            board=chess.Board()
+        board.push(rng.choice(list(board.legal_moves)))
+        if not board.is_game_over():
+            rows.append(board.fen()+",0.42")
+    rows.extend([CHECK]*4)
+    seen={}
+    mask=0
+    forced=0
+    for j,r in enumerate(rows):
+        fen=r.split(",")[0]
+        seen[fen]=seen.get(fen,0)+1
+        mask|=int(seen[fen]>4)<<j
+        if seen[fen]<=4 and dc.is_validation_position(fen,50,True):
+            forced+=1
+    assert forced
+    policy=dict(version=1,identity="all six FEN fields",spread_cp=100,depth=6,
+                scope="one volume",pov="white",reset="ucinewgame per position",mate_cp=3000)
+    meta=dict(dataset_id=f"test-{number}",producer="ShakeyBotData",rows=len(rows),parts=[],
+              corrections=dict(policy=policy),config=dict(depth=4,skip=8))
+    with py7zr.SevenZipFile(path,"x") as out:
+        def add(name,payload):
+            out.writestr(payload,name)
+            return dict(size=len(payload),sha256=hashlib.sha256(payload).hexdigest(),
+                        crc=f"{zlib.crc32(payload):08X}")
+        for i,part in enumerate((rows[:71],rows[71:])):
+            name=f"positions_{i:06d}.csv"
+            ref=add(name,("board,cp\n"+"\n".join(part)+"\n").encode())
+            meta["parts"].append(dict(rows=len(part),files={name:ref}))
+        if not legacy:
+            name="skip_after_four_v1.bin"
+            ref=add(name,mask.to_bytes((len(rows)+7)//8,"little"))
+            meta["selection"]=dict(name=name,version=1,order="source-lsb0",limit=4,skipped=mask.bit_count(),**ref)
+        add("provenance.json",json.dumps(meta).encode())
+    path.with_suffix(".7z.sha256").write_text(sha(path)+"  "+path.name+"\n")
+    return dict(path=str(path),sha256=sha(path)),rows
+
+
+class Streaming(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+
+    def test_native_full_parity(self):
+        rows=DATA+[CHECK,"7k/6Q1/6K1/8/8/8/8/8 b - - 0 1,30","7k/5Q2/6K1/8/8/8/8/8 b - - 0 1,0"]
+        rows.append("8/8/8/8/8/6k1/6q1/7K w - - 0 1,-30")
+        self.parity(rows)
+        terminal=("\n".join(rows[-4:])+"\n").encode()
+        _,_,counts=Encoder(0)(("test",0,4,terminal,bytes(4)))
+        self.assertEqual(list(counts[6:9]),[2,1,1])
+        with self.assertRaisesRegex(ValueError,"stalemate"):
+            Encoder(0)(("bad",0,1,b"7k/5Q2/6K1/8/8/8/8/8 b - - 0 1,1\n",b"\0"))
+
+    def parity(self,rows):
+        raw=("\n".join(rows)+"\n").encode()
+        for mode in (0,1,2):
+            _,encoded,counts=Encoder(mode)(("test",0,len(rows),raw,bytes(len(rows))))
+            at=0
+            for line in rows:
+                fen,value=dc.parse_csv_row(line)
+                for variant,sign in dc.symmetry_variants(fen,True):
+                    if dc.is_validation_position(variant,50,True)!=(mode!=1):
+                        continue
+                    i,m,s=hp.encode_fen_halfkp(variant)
+                    a=encoded[at]
+                    np.testing.assert_array_equal(a["i"],i)
+                    np.testing.assert_array_equal(a["m"],m)
+                    self.assertEqual(a["s"],s)
+                    self.assertEqual(a["y"],np.float32(max(-12,min(12,sign*value))/12))
+                    at+=1
+            self.assertEqual(at,len(encoded))
+            self.assertEqual(counts[0],len(rows))
+
+    def test_archives_order_cap_cursor(self):
+        self.archive_checks(False)
+
+    @unittest.skipUnless((WORK/"build/halfkp/scan").is_file(),"Optional legacy scanner unavailable")
+    def test_legacy_archive(self):
+        self.archive_checks(True)
+
+    def archive_checks(self,old):
+        entry,rows=fixture(self.root/f"{old}.7z",legacy=old)
+        v=Volume(entry)
+        expected=np.unpackbits(np.frombuffer(v.mask(),dtype="u1"),bitorder="little")[:len(rows)]
+        self.assertEqual(sum(expected),3)
+        self.assertTrue(expected[-3:].all())
+        for mode in (0,1,2):
+            a=list(windows(v,dict(workers=1,window=1),mode))
+            b=list(windows(v,dict(workers=20,window=1),mode))
+            self.assertEqual(len(a),2)
+            for left,right in zip(a,b,strict=True):
+                self.assertEqual(left[0],right[0])
+                np.testing.assert_array_equal(left[1],right[1])
+            again=list(windows(v,dict(workers=4,window=1),mode,a[0][0]))
+            self.assertEqual(len(again),1)
+            np.testing.assert_array_equal(a[1][1],again[0][1])
+        with self.assertRaisesRegex(ValueError,"checksum mismatch"):
+            Volume(dict(entry,sha256="0"*64))
+        v.parts["positions_000001.csv"][2]["sha256"]="0"*64
+        with self.assertRaisesRegex(ValueError,"Damaged"):
+            list(v.blocks())
+
+    def test_batch_conservation(self):
+        carry=np.empty(0,DTYPE)
+        actual=[]
+        expected=[]
+        for k,n in enumerate([1,0,3,101,2,5,14]):
+            a=np.zeros(n,DTYPE)
+            a["y"]=np.arange(n)+k*1000
+            order=shuffle(a,42,k//3,k)
+            expected.extend(a["y"][order])
+            it=batches(a,order,carry,13,k==6)
+            while True:
+                try:
+                    b=next(it)
+                    actual.extend(b["y"])
+                except StopIteration as e:
+                    carry=e.value
+                    break
+        self.assertEqual(actual,expected)
+        self.assertEqual(len(carry),0)
+
+    def test_interrupted_validation_and_checkpoint_fallback(self):
+        path=self.root/"sample.7z"
+        fixture(path)
+        run=self.root/"saved"
+        def invoke(action):
+            args=["train",action,"--run-dir",str(run)]
+            if action=="start":
+                args+=["--hidden-size","16","--batch-size","64","--window-chunks","1",
+                       "--pause-after-windows","1","--archive",str(path)]
+            with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
+                main()
+            return json.loads((run/"status.json").read_text())
+        self.assertEqual(invoke("start")["phase"],"paused")
+        old=json.loads((run/"checkpoint-1.json").read_text())
+        # Simulate a crash in validation. First validation window is durable.
+        from . import run as coordinator
+        real=coordinator.save
+        def after_save(path,meta):
+            real(path,meta)
+            if path.name=="validation.json" and meta["volume"]==0:
+                raise RuntimeError("injected validation interruption")
+        def stop_during_validation(model,data,metrics):
+            real_eval(model,data,metrics)
+            if (run/"checkpoint-0.json").exists() and (run/"status.json").exists():
+                if json.loads((run/"status.json").read_text())["phase"]=="validating":
+                    (run/"pause.request").touch()
+        real_eval=coordinator.Model.evaluate
+        with patch.object(coordinator,"save",side_effect=after_save), \
+             patch.object(coordinator.Model,"evaluate",stop_during_validation):
+            with self.assertRaisesRegex(RuntimeError,"injected"):
+                invoke("resume")
+        val=json.loads((run/"validation.json").read_text())
+        self.assertGreater(val["cursor"],0)
+        # A validation-only restart must not take another optimizer step.
+        with patch.object(coordinator.Model,"train",side_effect=AssertionError("retrained")):
+            self.assertEqual(invoke("resume")["phase"],"complete")
+        result=json.loads((run/"result.json").read_text())
+        self.assertEqual(result["totals"]["validation"],sum(json.loads(
+            (run/"validation.json").read_text())["counts"]))
+        # Recovery from a damaged newest generation chooses the earlier one.
+        cfg=json.loads((run/"run.json").read_text())
+        (run/"checkpoint-0.npz").write_bytes(b"damaged")
+        model=coordinator.Model(cfg)
+        state,checksum=model.restore(run,result["run"])
+        self.assertEqual(checksum,old["sha256"])
+        self.assertEqual(state["cursor"],71)
+
+    def test_crash_before_archive_consumption(self):
+        entry,_=fixture(self.root/"bad.7z")
+        v=Volume(entry)
+        v.selection["sha256"]="0"*64
+        with self.assertRaisesRegex(ValueError,"mask mismatch"):
+            next(windows(v,dict(window=1,workers=2),1))
+
+    def test_two_volume_gpu_resume(self):
+        paths=[self.root/f"v{i}.7z" for i in (1,2)]
+        for i,path in enumerate(paths,1):
+            fixture(path,i)
+        def invoke(name,action,pause=0):
+            root=self.root/name
+            args=["train",action,"--run-dir",str(root),"--pause-after-windows",str(pause)]
+            if action=="start":
+                args+=["--hidden-size","16","--batch-size","64","--window-chunks","1",
+                       "--archive",str(paths[0]),"--archive",str(paths[1])]
+            with patch("sys.argv",args),contextlib.redirect_stdout(io.StringIO()):
+                main()
+            return json.loads((root/"status.json").read_text())
+        self.assertEqual(invoke("full","start")["phase"],"complete")
+        self.assertEqual(invoke("restart","start",2)["phase"],"paused")
+        self.assertEqual(invoke("restart","resume")["phase"],"complete")
+        for name in ("full","restart"):
+            root=self.root/name
+            run=json.loads((root/"result.json").read_text())
+            self.assertEqual(run["totals"]["skipped"],6)
+            self.assertEqual(run["step"],(run["totals"]["train"]+63)//64)
+            self.assertEqual(sum(m["rows"] for m in run["material"].values()),run["totals"]["validation"])
+            cp=next(p for p in root.glob("checkpoint-?.npz") if sha(p)==run["checkpoint"])
+            with np.load(cp,allow_pickle=False) as state:
+                if name=="full":
+                    reference=[state[k] for k in state.files if k.startswith("arr_")]
+                    ref_step=run["step"]
+                else:
+                    self.assertEqual(ref_step,run["step"])
+                    for i,leaf in enumerate(reference):
+                        np.testing.assert_allclose(leaf,state[f"arr_{i}"],rtol=1e-5,atol=1e-6)
+        self.assertEqual(invoke("restart","resume")["phase"],"complete")
+
+
+if __name__=="__main__":
+    unittest.main()
