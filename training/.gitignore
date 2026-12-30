@@ -25,6 +25,11 @@
 !/streaming/__main__.py
 !/streaming/check_engine.cpp
 !/streaming/common.py
+!/streaming/comparison.py
+!/streaming/test_stm.cpp
+!/streaming/test_stm_kernels.cpp
+!/streaming/test_stm.py
+!/streaming/benchmark_stm.py
 !/streaming/legacy.py
 !/streaming/model.py
 !/streaming/run.py

@@ -18,9 +18,20 @@ def check(ok,message):
         raise ValueError(message)
 
 
+F1 = dict(version=5, model="halfkp_stm", score_pov="mover", order="mover-first",
+          activation="crelu", output_heads=1, hidden=512, clip_cp=1200, factorisation=FACTORISATION)
+
+
 def uses_factorisation(cfg):
     # v1 must remain readable with its original run digest. Older trainers
     # reject v2 before attempting to restore its extra optimiser state.
+    if cfg["version"] == 5:
+        check(all(cfg.get(k)==v for k,v in F1.items()) and "head_mapping" not in cfg,
+              "Unknown F1 architecture or score convention")
+        return True
+    check(cfg.get("model","halfkp_wp")=="halfkp_wp" and
+          not {"activation","score_pov","order","output_heads","head_mapping"}.intersection(cfg),
+          "Unexpected model metadata")
     if cfg["version"] == 1:
         check("factorisation" not in cfg, "Unexpected factorisation in a v1 run")
         return False

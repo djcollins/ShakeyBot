@@ -468,7 +468,8 @@ static void handle_setoption(const std::string &line,
     std::size_t value_pos = rest.find(" value ");
     if (value_pos == std::string::npos)
     {
-        name = trim(rest);
+        // trim() removes the final space in "NeuralModelPath value ".
+        name = rest == "NeuralModelPath value" ? "NeuralModelPath" : trim(rest);
         value.clear();
     }
     else
@@ -546,7 +547,7 @@ static void handle_setoption(const std::string &line,
     }
     else if (name == "NeuralModelPath")
     {
-        if (value.empty())
+        if (value.empty() || value == "<empty>")
         {
             fast_engine::unload_neural_simple_model();
             fast_engine::unload_neural_quant_model();
@@ -565,10 +566,21 @@ static void handle_setoption(const std::string &line,
                 if (load_model_for_backend(config.eval_backend, resolved_path, error))
                     io.send("info string NeuralModelPath loaded " + resolved_path);
                 else
+                {
+                    // The library loads transactionally. A UCI request for a
+                    // broken replacement at the *same path* must also block go.
+                    if (backend_uses_halfkp_quant_model(config.eval_backend))
+                        fast_engine::unload_neural_halfkp_quant_model();
+                    if (backend_uses_halfkp_float_model(config.eval_backend))
+                        fast_engine::unload_neural_halfkp_model();
                     io.send("info string NeuralModelPath load failed: " + error);
+                }
             }
             else
             {
+                // Path may be set before EvalBackend, even on same-file reload.
+                fast_engine::unload_neural_halfkp_model();
+                fast_engine::unload_neural_halfkp_quant_model();
                 io.send("info string NeuralModelPath set " + value);
             }
         }
@@ -1064,7 +1076,8 @@ static bool check_accumulator_position(const std::string &label,
     ++test.checks;
     const int diff = std::abs(static_cast<int>(accum_score) - static_cast<int>(stateless_score));
     const bool hash_match = fast_engine::neural_accumulator_matches(board, accum_cfg, accum);
-    if (diff <= 1 && hash_match)
+    const int tolerance = accum_cfg.eval_backend == EvalBackend::NeuralHalfkpQuantAccum ? 0 : 1;
+    if (diff <= tolerance && hash_match)
         return true;
 
     ++test.failures;

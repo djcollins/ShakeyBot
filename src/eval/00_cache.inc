@@ -182,10 +182,8 @@ thread_local std::uint64_t active_eval_config_signature = 0ULL;
 
 static inline std::uint64_t eval_cache_key(const Board &board, const EngineConfig &cfg)
 {
-    // NOTE: evaluate_white_pov_with_config() is independent of side-to-move (tempo
-    // is applied later in evaluate_for_side_to_move_with_config). The underlying
-    // library hash includes side-to-move and other state; we keep it as-is for
-    // correctness and simplicity.
+    // Keep turn in the full hash. Mover-first models can give different
+    // White scores for the same placement depending on who moves next.
     std::uint64_t k = board.hash();
 
     const std::uint64_t sig = active_eval_config == &cfg

@@ -572,6 +572,7 @@ namespace fast_engine
                                       const IterationCallback &on_iter,
                                       bool keep_searching_at_max_depth)
     {
+        prepare_search_evaluation(config_, tt_);
         tt_.new_search();
         const bool use_quiescence = config_.use_quiescence;
 

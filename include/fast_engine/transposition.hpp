@@ -52,6 +52,14 @@ namespace fast_engine
 
         void resize(std::size_t maxEntries);
         void clear();      // O(1): bump generation
+        // Bind before any root probe. A logical clear invalidates values,
+        // static evaluations and best moves from the previous model.
+        void bind_evaluation(std::uint64_t signature)
+        {
+            if (evaluation_ && *evaluation_ != signature)
+                clear();
+            evaluation_ = signature;
+        }
         void new_search(); // bump generation, keep older entries probeable
 
         std::optional<TTEntry> probe(std::uint64_t key) const;
@@ -64,6 +72,8 @@ namespace fast_engine
         static constexpr std::size_t stored_entry_bytes() { return sizeof(PackedEntry); }
 
     private:
+        std::optional<std::uint64_t> evaluation_;
+
         // Compact entry stored in the main TT array.
         struct PackedEntry
         {

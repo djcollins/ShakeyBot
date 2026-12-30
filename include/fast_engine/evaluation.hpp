@@ -42,6 +42,7 @@ namespace fast_engine
     // Clears the full evaluation cache (used to avoid cross-game cache effects).
     // This does not affect the TT or other search heuristics.
     void clear_eval_cache();
+    std::uint64_t search_evaluation_signature(const EngineConfig &cfg);
     void begin_eval_cache_search(const EngineConfig &cfg);
     void end_eval_cache_search(const EngineConfig &cfg) noexcept;
     bool probe_eval_cache(const chess::Board &board, const EngineConfig &cfg, Score &out) noexcept;
@@ -62,6 +63,7 @@ namespace fast_engine
         alignas(64) Storage storage{};
         int hidden_size = 0;
         std::uint64_t board_hash = 0ULL;
+        std::uint64_t model_generation = 0;
         bool quantized = false;
         bool halfkp = false;
         bool valid = false;

@@ -19,6 +19,7 @@ from .source import DTYPE,Volume,Encoder,windows
 from .model import Model,batches,fold,shuffle
 from .verify import checkpoint_parameters,reference
 from .__main__ import main
+from .test_stm import STM  # Include the compiled mover-first checks in train test.
 
 DATA=(Path(__file__).parents[1]/"tests/golden_valid.csv").read_text().splitlines()[1:]
 CHECK="Q6k/8/8/8/8/8/8/K7 b - - 0 1,29.99"

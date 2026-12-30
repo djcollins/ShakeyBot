@@ -168,5 +168,6 @@ namespace fast_engine
                         Score beta = SEARCH_INF,
                         SearchControl *control = nullptr);
 
+    void prepare_search_evaluation(const EngineConfig &config, TranspositionTable &tt);
     void reset_search_heuristics();
 } // namespace fast_engine

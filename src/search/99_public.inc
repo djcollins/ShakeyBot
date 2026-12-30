@@ -105,6 +105,18 @@ namespace
     }
 } // namespace
 
+void prepare_search_evaluation(const EngineConfig &config, TranspositionTable &tt)
+{
+    // Heuristics and lazy accumulators are search-wide, while each Engine
+    // owns a distinct TT. Handle direct API callers as well as UCI reloads.
+    static std::optional<std::uint64_t> previous;
+    const auto signature = search_evaluation_signature(config);
+    tt.bind_evaluation(signature);
+    if (previous && *previous != signature)
+        reset_search_heuristics();
+    previous = signature;
+}
+
 bool find_best_move(chess::Board &board,
                     int depth,
                     const EngineConfig &config,
@@ -119,6 +131,7 @@ bool find_best_move(chess::Board &board,
                     Score beta,
                     SearchControl *control)
 {
+    prepare_search_evaluation(config, tt);
     ScopedEvalCacheSearch eval_cache_scope(config);
     (void)allow_iid;
     stats = SearchStats{};

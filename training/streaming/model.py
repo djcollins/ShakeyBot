@@ -3,11 +3,14 @@ from collections import deque
 import json
 import math
 import os
+from pathlib import Path
+import time
 import numpy as np
 
 from training import halfkp_train as hp
 from .common import atomic, check, save, sha, uses_factorisation
 from .source import DTYPE
+from . import comparison
 
 
 # HalfKP index = 640 * own_king_square + 64 * relative_piece + piece_square.
@@ -56,6 +59,11 @@ def batches(rows,order,carry,batch,finish):
     return carry
 
 
+def turn_score(score, stm, xp):
+    """White to mover or mover to White. s is 1 for White and 0 for Black."""
+    return xp.where(stm == 1, score, -score)
+
+
 def update_metrics(metrics,pred,data):
     errors=np.abs(pred.astype(np.float64)-data["y"])*1200
     check(np.isfinite(errors).all(),"Nonfinite validation output")
@@ -74,7 +82,9 @@ class Model:
         check(self.device.platform=="gpu","CUDA device required. Check WSL JAX configuration.")
         self.batch=cfg["batch"]
         self.factorised=uses_factorisation(cfg)
-        self.params,plain_forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized")
+        self.stm_first=cfg["version"]==5
+        self.params,plain_forward=hp.build_halfkp_model(jax,jnp,cfg["seed"],cfg["hidden"],0,0,
+                                                        "materialized",stm_first=self.stm_first)
         if self.factorised:
             # Preserve the control's random keys and effective initial weights.
             self.params["psqt"]=jnp.zeros((PIECE_SQUARES,cfg["hidden"]),dtype=jnp.float32)
@@ -88,7 +98,8 @@ class Model:
         self.carry=np.empty(0,DTYPE)
 
         def loss(p,i,m,s,y,n):
-            losses=optax.huber_loss(forward(p,i,m,s),y,delta=cfg["huber"])
+            target=turn_score(y,s,jnp) if self.stm_first else y
+            losses=optax.huber_loss(forward(p,i,m,s),target,delta=cfg["huber"])
             return jnp.sum(jnp.where(jnp.arange(self.batch)<n,losses,0.0))/n
 
         def step(p,opt,inputs,n):
@@ -96,10 +107,30 @@ class Model:
             updates,opt=tx.update(g,opt,p)
             return optax.apply_updates(p,updates),opt,value
         self.step=jax.jit(step,donate_argnums=(0,1))
-        self.predict=jax.jit(forward)
-        self.predict_plain=jax.jit(plain_forward)
+
+        def white(p,i,m,s):
+            raw=plain_forward(p,i,m,s)
+            return turn_score(raw,s,jnp) if self.stm_first else raw
+
+        self.predict=jax.jit(lambda p,i,m,s: white(fold(p),i,m,s))
+        self.predict_plain=jax.jit(white)
+
+    def load_control(self,cfg):
+        from .verify import checkpoint_parameters
+        control=cfg["baseline"]
+        path=Path(control["path"])
+        check(sha(path)==control["checkpoint"],"Frozen E1 checkpoint changed")
+        e1=dict(version=2,hidden=cfg["hidden"],factorisation=cfg["factorisation"])
+        with np.load(path,allow_pickle=False) as data:
+            self.control=self.jax.device_put(fold(checkpoint_parameters(data,e1,control)))
+        # Never run the E1 weights through the mover-first forward path.
+        import jax.numpy as jnp
+        _,wp=hp.build_halfkp_model(self.jax,jnp,cfg["seed"],cfg["hidden"],0,0,"materialized")
+        self.predict_control=self.jax.jit(wp)
 
     def inputs(self,data):
+        if self.stm_first:
+            check(np.all((data["s"]==0)|(data["s"]==1)), "Invalid side to move")
         if len(data)<self.batch:
             padded=np.zeros(self.batch,DTYPE)
             padded[:len(data)]=data
@@ -143,6 +174,12 @@ class Model:
             data=rows[start:start+self.batch]
             i,m,s,_=self.inputs(data)
             pred=np.asarray(self.predict(self.params,i,m,s))[:len(data)]
+            if "comparison" in metrics:
+                started=time.monotonic()
+                control=np.asarray(self.predict_control(self.control,i,m,s))[:len(data)]
+                metrics["comparison"]["e1_seconds"]+=time.monotonic()-started
+                comparison.update(metrics["comparison"],data,pred,control)
+                update_metrics(metrics["e1"],control,data)
             update_metrics(metrics,pred,data)
 
     def checkpoint(self,root,run_id,state):
@@ -150,6 +187,8 @@ class Model:
         slot=(state["generation"]+1)%2
         path=root/f"checkpoint-{slot}.npz"
         meta=dict(state,generation=state["generation"]+1,run=run_id)
+        if self.stm_first:
+            meta["score_pov"]="mover"
         tree=self.jax.device_get((self.params,self.opt))
         leaves=self.jax.tree_util.tree_leaves(tree)
         check(all(np.isfinite(x).all() for x in leaves),"Invalid model or Adam state")
@@ -203,6 +242,8 @@ class Model:
                 check(self.carry.dtype==DTYPE and len(self.carry)<self.batch and
                       len(self.carry)+meta["trained"]==meta["offered"],"Invalid carry")
                 check(int(self.opt[0].count)==meta["step"],"Optimizer step mismatch")
+                check(meta.pop("score_pov",None)==("mover" if self.stm_first else None),
+                      "Wrong checkpoint score convention")
                 return meta,checksum
         check(not refs,"Neither checkpoint is intact")
         return None,None
@@ -211,12 +252,12 @@ class Model:
         tmp=root/"halfkp_model.txt.part"
         effective=fold(self.jax.device_get(self.params))
         check(np.isfinite(effective["w1"]).all(),"Nonfinite folded HalfKP weights")
-        hp.export_model(effective,tmp,1200.)
+        hp.export_model(dict(effective,stm_first=self.stm_first),tmp,1200.)
         # Parse the float export one row at a time. Splitting all 21M text
         # tokens into Python objects would overwhelm the streaming budget.
         loaded={}
         with tmp.open(buffering=1024*1024) as f:
-            check(f.readline().strip()=="SHAKEYBOT_HALFKP_WP_V1","Unexpected export format")
+            check(f.readline().strip()==(hp.STM_HEADER if self.stm_first else "SHAKEYBOT_HALFKP_WP_V1"),"Unexpected export format")
             features,hidden=map(int,f.readline().split())
             check((features,hidden)==self.params["w1"].shape and
                   f.readline().split()==["output_scale_cp","1200"],"Export metadata mismatch")
@@ -239,7 +280,7 @@ class Model:
         np.testing.assert_array_equal(np.asarray(self.predict_plain(reloaded,i,m,s))[:len(sample)],expected)
         with self.jax.default_matmul_precision("highest"):
             full_precision=np.asarray(self.predict_plain(reloaded,i,m,s))[:len(sample)]
-        actual=hp.predict_numpy(loaded,sample["i"],sample["m"],sample["s"])
+        actual=hp.predict_numpy(dict(loaded,stm_first=self.stm_first),sample["i"],sample["m"],sample["s"])
         np.testing.assert_allclose(actual,full_precision,rtol=1e-4,atol=2e-5)
         print(f"Export verified. Max default GPU vs FP32 difference: {1200*np.max(np.abs(expected-actual)):.5f} cp",flush=True)
         os.replace(tmp,root/"halfkp_model.txt")

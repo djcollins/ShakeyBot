@@ -306,7 +306,7 @@ Score evaluate_white_pov_with_accumulator(const Board &board,
         if (cfg.neural_accumulator_check)
         {
             const Score stateless = evaluate_neural_halfkp_quant_white_pov(board);
-            if (std::abs(static_cast<int>(result) - static_cast<int>(stateless)) > 1 && stats)
+            if (result != stateless && stats)
                 ++stats->check_failures;
         }
     }
@@ -348,6 +348,13 @@ Score tempo_bonus_for_phase_units(int phase_units_remaining,
     const int phase_0_256 = (phase * 256 + TOTAL_PHASE / 2) / TOTAL_PHASE;
     return static_cast<Score>(
         (static_cast<std::int64_t>(cfg.tempo_bonus_cp) * (256 - phase_0_256) + 128) / 256);
+}
+
+std::uint64_t search_evaluation_signature(const EngineConfig &cfg)
+{
+    // TT entries contain post-tempo side-to-move evaluations and search scores.
+    return eval_config_signature(cfg) ^ rotl64(halfkp_generation, 31) ^
+           (static_cast<std::uint64_t>(cfg.tempo_bonus_cp) * 0x9E3779B97F4A7C15ULL);
 }
 
 void clear_eval_cache()
@@ -424,6 +431,8 @@ const std::string &neural_quant_model_path()
 bool load_neural_halfkp_model(const std::string &path, std::string &error)
 {
     const bool ok = load_neural_halfkp_model_impl(path, error);
+    if (ok)
+        ++halfkp_generation;
     clear_eval_cache();
     return ok;
 }
@@ -431,6 +440,7 @@ bool load_neural_halfkp_model(const std::string &path, std::string &error)
 void unload_neural_halfkp_model()
 {
     unload_neural_halfkp_model_impl();
+    ++halfkp_generation;
     clear_eval_cache();
 }
 
@@ -447,6 +457,8 @@ const std::string &neural_halfkp_model_path()
 bool load_neural_halfkp_quant_model(const std::string &path, std::string &error)
 {
     const bool ok = load_neural_halfkp_quant_model_impl(path, error);
+    if (ok)
+        ++halfkp_generation;
     clear_eval_cache();
     return ok;
 }
@@ -454,6 +466,7 @@ bool load_neural_halfkp_quant_model(const std::string &path, std::string &error)
 void unload_neural_halfkp_quant_model()
 {
     unload_neural_halfkp_quant_model_impl();
+    ++halfkp_generation;
     clear_eval_cache();
 }
 
@@ -524,7 +537,8 @@ void copy_neural_accumulator_for_config(const NeuralAccumulator &parent,
                                         const EngineConfig &cfg,
                                         NeuralAccumulator &child) noexcept
 {
-    if (!parent.valid)
+    if (!parent.valid || (cfg.eval_backend == EvalBackend::NeuralHalfkpQuantAccum &&
+                          !neural_halfkp_quant_accumulator_model_matches(parent)))
     {
         child = NeuralAccumulator{};
         return;

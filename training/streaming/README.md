@@ -68,6 +68,57 @@ bash training/wsl.sh train verify --run-dir out/e1
 python training/halfkp_train.py quantize --input out/e1/halfkp_model.txt --output out/e1/halfkp_quant.txt
 ```
 
+## F1 · Side to move first
+
+Start from a completed E1 run. Supply the same archives in E1 order.
+This example only checks configuration and the pinned checkpoint.
+
+~~~powershell
+$f1 = @('--run-dir', 'out/f1-1b-d4', '--archive', '../ShakeyBotData/output/lichess-depth4/archives/lichess-d4-00001.7z', '--factorisation', 'psqt-v1', '--stm-first', '--baseline-dir', 'out/e1-1b-d4')
+.\training\wsl.cmd train start @f1 --dry-run
+~~~
+
+Omit `--dry-run` when ready to train. Resume uses saved settings.
+Keep the E1 checkpoint and its run, result and audit records available.
+Use a fresh destination for each verified model.
+
+~~~powershell
+.\training\wsl.cmd train resume --run-dir out/f1-1b-d4
+.\training\wsl.cmd train verify --run-dir out/f1-1b-d4 --quantize-to models/halfkp_stm_h512_e1_1b_d4_fact_quant.txt
+~~~
+
+F1 uses run version 5, with the original stream layout, occurrence cap, shuffle,
+augmentation and training budget. A stored turn of 1 means White and 0 means Black.
+Both accumulators stay in physical White, Black order. Only the direct H512 CReLU
+head sees mover, opponent order. Optimise its raw score against the stored White
+target negated for Black. Fold the shared PSQT table as in E1. Colour inversion
+with a turn flip produces an equivalent mover example. Keep these examples for
+equal exposure. Full validation compares White scores before manual tempo on
+identical F1 and E1 rows. Paired metrics include signed error (prediction
+minus target) by turn and material.
+
+The float and integer contracts are `SHAKEYBOT_HALFKP_STM_V1` and
+`SHAKEYBOT_HALFKP_STM_QUANT_V1`. Both require 40,960 features, H512, one direct
+head and 1,200 cp output scale. Use the F1 executable for both tournament entries.
+Legacy WP models retain White-first order, including deeper networks. The public
+White evaluator reverses the raw F1 sign for Black. Both engines then apply the
+same phase-dependent tempo when returning a score to search. KPK and configured
+heuristic fallbacks keep their existing precedence.
+
+Verification uses up to 256 retained validation FENs of each turn from the first
+100,000 source positions, excluding terminal positions and three-piece endings.
+It checks an independent unfolded predictor, the engine and applied tempo.
+The separate tempo diagnostic compares raw and adjusted errors with fixed weights.
+Int16 publication requires exact integer engine parity, average difference from
+rounded float at most 0.5 cp and maximum at most 2 cp on this sample.
+
+For the optional fixed-node comparison, run
+`python -m training.streaming.benchmark_stm --help` from the checkout.
+Supply the two executables, original E1 int16 file, pilot F1 int16 file and
+a fresh JSON output path. Synthetic comparison models use zero bias and
+opposite weights on the two halves. Swapping inputs and reversing the sign
+preserves the White score, keeping search trees fixed.
+
 ## Data and model
 
 - Inputs are corrected 7-Zip volumes with SHA-256 sidecars and producer provenance. Each solid group is read into bounded RAM and checked for size, order, CRC, member digest and decompressor success before release. The archive reader has a 512 MiB limit per uncompressed group. No CSV extraction directory is needed.
@@ -76,7 +127,7 @@ python training/halfkp_train.py quantize --input out/e1/halfkp_model.txt --outpu
 - The validation target is 50 buckets per thousand using `fnv1a64_canonical_symmetry_v1`. The split and known small feature overlap are unchanged. The first four occurrences are retained in either split. Every retained position produces the original and colour-inverted variants. Horizontal reflection and its colour inverse require no castling rights.
 - C++ reads chunks of up to 10,000 source rows. Twenty worker threads call the same native encoding and transformation functions as the reference preprocessor. Workers write directly into Python-owned NumPy buffers with 188 bytes per example. Outstanding work is bounded, and the consumer always sees source order before shuffling.
 - Shuffle each window of 25 chunks independently using PCG64 keyed by seed, volume index and starting source row. Window boundaries follow complete chunks. Up to one future window is prepared while the GPU uses the current one. Partial 65,536-example batches carry across windows and volumes. The final batch is padded once. A loss mask excludes padding and divides by the actual example count.
-- H512, White POV, float32, a ±1,200 cp training clip, Huber delta 0.1, AdamW at 0.001 with weight decay 0.00001. The optimizer spans the entire epoch. The public engine converts the White score for Black and applies tempo. The network architecture stays unchanged.
+- H512, White POV, float32, a ±1,200 cp training clip, Huber delta 0.1, AdamW at 0.001 with weight decay 0.00001. The optimizer spans the entire epoch. The public engine converts the White score for Black and applies tempo. F1 changes the output order and training perspective as described above.
 - Quick checks use a fixed sample of up to about 65,536 held-out examples across the input list. The final validation pass reads the archives again with the final weights frozen. MAE is the global sum of absolute differences from clipped targets in centipawns divided by actual examples. Six material buckets are reported separately. Each training example contributes one update opportunity, regardless of the extra audit and validation reads.
 
 ## Recovery and outputs

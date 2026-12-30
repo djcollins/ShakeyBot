@@ -1076,6 +1076,16 @@ def hidden_size_from_params(params: dict[str, np.ndarray]) -> int:
     return layer_sizes_from_params(params)[0]
 
 
+STM_HEADER = "SHAKEYBOT_HALFKP_STM_V1"
+STM_QUANT_HEADER = "SHAKEYBOT_HALFKP_STM_QUANT_V1"
+
+
+def check_stm_head(hidden, deep, scale):
+    # The V1 header defines HalfKP, CReLU, one direct mover-first head.
+    if hidden != 512 or deep or scale != 1200:
+        raise ValueError("STM V1 requires one direct H512 head and 1200 cp scale")
+
+
 def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_cp: float = OUTPUT_SCALE_CP) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     w1 = np.asarray(params["w1"], dtype=np.float32)
@@ -1107,6 +1117,9 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
         w4 = np.asarray([], dtype=np.float32)
         b4 = np.asarray(0.0, dtype=np.float32)
         hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2})
+    stm_first = params.get("stm_first", False)
+    if stm_first:
+        check_stm_head(hidden_size, has_layer2 or has_layer3, output_scale_cp)
     with output_path.open("w", encoding="utf-8", newline="\n", buffering=1024*1024) as f:
         if has_layer3:
             f.write("SHAKEYBOT_HALFKP_WP_3L_V1\n")
@@ -1115,7 +1128,7 @@ def export_model(params: dict[str, np.ndarray], output_path: Path, output_scale_
             f.write("SHAKEYBOT_HALFKP_WP_2L_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size} {layer2_size}\n")
         else:
-            f.write("SHAKEYBOT_HALFKP_WP_V1\n")
+            f.write(STM_HEADER + "\n" if stm_first else "SHAKEYBOT_HALFKP_WP_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size}\n")
         f.write(f"output_scale_cp {output_scale_cp:.9g}\n")
         f.write("w1\n")
@@ -1173,7 +1186,7 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
         return token
 
     header = take()
-    if header not in ("SHAKEYBOT_HALFKP_WP_V1", "SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1"):
+    if header not in (STM_HEADER, "SHAKEYBOT_HALFKP_WP_V1", "SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1"):
         raise ValueError("bad model header")
     has_layer2 = header in ("SHAKEYBOT_HALFKP_WP_2L_V1", "SHAKEYBOT_HALFKP_WP_3L_V1")
     has_layer3 = header == "SHAKEYBOT_HALFKP_WP_3L_V1"
@@ -1186,6 +1199,8 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
     if take() != "output_scale_cp":
         raise ValueError("missing output_scale_cp")
     output_scale_cp = float(take())
+    if header == STM_HEADER:
+        check_stm_head(hidden, False, output_scale_cp)
     if take() != "w1":
         raise ValueError("missing w1")
     w1 = np.asarray([float(take()) for _ in range(FEATURE_COUNT * hidden)], dtype=np.float32)
@@ -1239,7 +1254,12 @@ def load_exported_model(path: Path) -> dict[str, np.ndarray | float]:
     b2 = float(take())
     if pos != len(tokens):
         raise ValueError("extra tokens after b2")
-    return {"w1": w1, "b1": b1, "w2": w2, "b2": np.float32(b2), "output_scale_cp": output_scale_cp}
+    model = {"w1": w1, "b1": b1, "w2": w2, "b2": np.float32(b2), "output_scale_cp": output_scale_cp}
+    if header == STM_HEADER:
+        if not all(np.isfinite(v).all() for v in model.values()):
+            raise ValueError("Nonfinite STM model")
+        model["stm_first"] = True
+    return model
 
 
 def auto_i16_scale(values: np.ndarray, cap: int) -> int:
@@ -1299,6 +1319,14 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
         b4 = np.asarray(0.0, dtype=np.float32)
         hidden_size, layer2_size, layer3_size = layer_sizes_from_params({"w1": w1, "b1": b1, "w2": w2})
 
+    if model.get("stm_first"):
+        check_stm_head(hidden_size, has_layer2 or has_layer3, output_scale_cp)
+        for values, scale in ((w1, activation_scale), (w2, output_weight_scale)):
+            if not (1 <= scale <= 32768 and np.max(np.abs(values)) * float(scale) <= 32767.01):
+                raise ValueError("Unsafe STM weight or scale")
+        if not (np.max(np.abs(b1)) * activation_scale < 2**30 and
+                abs(float(b2)) * activation_scale * output_weight_scale < 2**61):
+            raise ValueError("Unsafe STM bias")
     w1_q = np.rint(w1 * activation_scale).clip(-32768, 32767).astype(np.int16)
     b1_q = np.rint(b1 * activation_scale).astype(np.int32)
     if has_layer2:
@@ -1350,6 +1378,7 @@ def quantize_exported_model(model: dict[str, np.ndarray | float],
     return {
         "w1_q": w1_q,
         "b1_q": b1_q,
+        **({"stm_first": True} if model.get("stm_first") else {}),
         "w2_q": w2_q,
         "b2_q": b2_q,
         "activation_scale": activation_scale,
@@ -1369,6 +1398,8 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
     hidden_size = int(q["hidden_size"])
     layer2_size = int(q.get("layer2_size", 0))
     layer3_size = int(q.get("layer3_size", 0))
+    if q.get("stm_first"):
+        check_stm_head(hidden_size, layer2_size or layer3_size, q["output_scale_cp"])
     with output_path.open("w", encoding="utf-8", newline="\n") as f:
         if layer3_size > 0:
             f.write("SHAKEYBOT_HALFKP_WP_3L_QUANT_V1\n")
@@ -1377,7 +1408,7 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
             f.write("SHAKEYBOT_HALFKP_WP_2L_QUANT_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size} {layer2_size}\n")
         else:
-            f.write("SHAKEYBOT_HALFKP_WP_QUANT_V1\n")
+            f.write(STM_QUANT_HEADER + "\n" if q.get("stm_first") else "SHAKEYBOT_HALFKP_WP_QUANT_V1\n")
             f.write(f"{FEATURE_COUNT} {hidden_size}\n")
         f.write(f"output_scale_cp {float(q['output_scale_cp']):.9g}\n")
         f.write(f"activation_scale {int(q['activation_scale'])}\n")
@@ -1432,17 +1463,20 @@ def export_quantized_model(q: dict[str, np.ndarray | int | float], output_path: 
             f.write(f"{int(q['b2_q'])}\n")
 
 
-def order_perspectives(hidden: np.ndarray, stm: np.ndarray) -> np.ndarray:
+def order_perspectives(hidden: np.ndarray, stm: np.ndarray, stm_first=False) -> np.ndarray:
+    if stm_first:
+        if stm.shape != (len(hidden),) or not np.all((stm == 0) | (stm == 1)):
+            raise ValueError("Expected one binary side per position")
+        hidden = np.where(stm[:, None, None] == 1, hidden, hidden[:, ::-1])
     white = hidden[:, WHITE_PERSPECTIVE, :]
     black = hidden[:, BLACK_PERSPECTIVE, :]
-    _ = stm
     return np.concatenate([white, black], axis=1)
 
 
 def predict_numpy(params: dict[str, np.ndarray], indices: np.ndarray, mask: np.ndarray, stm: np.ndarray) -> np.ndarray:
     hidden = params["w1"][indices] * mask[..., None]
     hidden = hidden.sum(axis=2) + params["b1"]
-    hidden = np.clip(order_perspectives(hidden, stm), 0.0, 1.0)
+    hidden = np.clip(order_perspectives(hidden, stm, params.get("stm_first")), 0.0, 1.0)
     if "w4" in params:
         hidden2 = hidden @ params["w2"] + params["b2"]
         hidden2 = np.clip(hidden2, 0.0, 1.0)
@@ -1453,7 +1487,8 @@ def predict_numpy(params: dict[str, np.ndarray], indices: np.ndarray, mask: np.n
         hidden2 = hidden @ params["w2"] + params["b2"]
         hidden2 = np.clip(hidden2, 0.0, 1.0)
         return hidden2 @ params["w3"] + params["b3"]
-    return hidden @ params["w2"] + params["b2"]
+    raw = hidden @ params["w2"] + params["b2"]
+    return np.where(stm == 1, raw, -raw) if params.get("stm_first") else raw
 
 
 def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
@@ -1465,7 +1500,7 @@ def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
     w2_q = np.asarray(q["w2_q"], dtype=np.int64)
     hidden_q = w1_q[indices] * mask[..., None]
     hidden_q = hidden_q.sum(axis=2, dtype=np.int64) + b1_q
-    hidden_q = np.clip(order_perspectives(hidden_q, stm), 0, int(q["activation_scale"]))
+    hidden_q = np.clip(order_perspectives(hidden_q, stm, q.get("stm_first")), 0, int(q["activation_scale"]))
     if int(q.get("layer3_size", 0)) > 0:
         b2_q = np.asarray(q["b2_q"], dtype=np.int64)
         w3_q = np.asarray(q["w3_q"], dtype=np.int64)
@@ -1494,23 +1529,17 @@ def predict_quantized_cp(q: dict[str, np.ndarray | int | float],
     b2_q = np.int64(q["b2_q"])
     output_q = hidden_q @ w2_q + b2_q
     denom = float(int(q["activation_scale"]) * int(q["output_weight_scale"]))
+    if q.get("stm_first"):
+        # Match C++ llround (half away from zero), then restore White POV.
+        cp = np.clip(output_q.astype(np.longdouble) * q["output_scale_cp"] / denom, -30000, 30000)
+        raw = np.copysign(np.floor(np.abs(cp) + 0.5), cp).astype(np.int64)
+        return np.where(stm == 1, raw, -raw)
     return np.rint(output_q.astype(np.float64) * float(q["output_scale_cp"]) / denom)
 
 
 def command_quantize(args: argparse.Namespace) -> int:
     model = load_exported_model(Path(args.input))
-    params = {
-        "w1": np.asarray(model["w1"], dtype=np.float32),
-        "b1": np.asarray(model["b1"], dtype=np.float32),
-        "w2": np.asarray(model["w2"], dtype=np.float32),
-        "b2": np.asarray(model["b2"], dtype=np.float32),
-    }
-    if "w3" in model:
-        params["w3"] = np.asarray(model["w3"], dtype=np.float32)
-        params["b3"] = np.asarray(model["b3"], dtype=np.float32)
-    if "w4" in model:
-        params["w4"] = np.asarray(model["w4"], dtype=np.float32)
-        params["b4"] = np.asarray(model["b4"], dtype=np.float32)
+    params = model  # Preserve output perspective metadata.
     activation_scale = parse_quant_scale(args.activation_scale, params["w1"], args.scale_cap, "activation_scale")
     if "w4" in params:
         layer2_weight_scale = parse_quant_scale(args.layer2_weight_scale, params["w2"], args.scale_cap, "layer2_weight_scale")
@@ -1624,18 +1653,7 @@ def command_make_smoke_model(args: argparse.Namespace) -> int:
 
 def command_check_export(args: argparse.Namespace) -> int:
     model = load_exported_model(Path(args.model))
-    params = {
-        "w1": np.asarray(model["w1"], dtype=np.float32),
-        "b1": np.asarray(model["b1"], dtype=np.float32),
-        "w2": np.asarray(model["w2"], dtype=np.float32),
-        "b2": np.asarray(model["b2"], dtype=np.float32),
-    }
-    if "w3" in model:
-        params["w3"] = np.asarray(model["w3"], dtype=np.float32)
-        params["b3"] = np.asarray(model["b3"], dtype=np.float32)
-    if "w4" in model:
-        params["w4"] = np.asarray(model["w4"], dtype=np.float32)
-        params["b4"] = np.asarray(model["b4"], dtype=np.float32)
+    params = model  # Preserve output perspective metadata.
     indices, mask, stm = encode_fen_halfkp(args.fen)
     pred_norm = float(predict_numpy(params, indices[None, :, :], mask[None, :, :], np.asarray([stm], dtype=np.int8))[0])
     scale = float(model["output_scale_cp"])
@@ -1645,18 +1663,7 @@ def command_check_export(args: argparse.Namespace) -> int:
 
 def command_eval_shards(args: argparse.Namespace) -> int:
     model = load_exported_model(Path(args.model))
-    params = {
-        "w1": np.asarray(model["w1"], dtype=np.float32),
-        "b1": np.asarray(model["b1"], dtype=np.float32),
-        "w2": np.asarray(model["w2"], dtype=np.float32),
-        "b2": np.asarray(model["b2"], dtype=np.float32),
-    }
-    if "w3" in model:
-        params["w3"] = np.asarray(model["w3"], dtype=np.float32)
-        params["b3"] = np.asarray(model["b3"], dtype=np.float32)
-    if "w4" in model:
-        params["w4"] = np.asarray(model["w4"], dtype=np.float32)
-        params["b4"] = np.asarray(model["b4"], dtype=np.float32)
+    params = model  # Preserve output perspective metadata.
 
     shard_dir = Path(args.shard_dir)
     if args.split == "val":
@@ -1788,8 +1795,11 @@ def command_test_augmentation(_: argparse.Namespace) -> int:
     return 0
 
 
-def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, feature_transformer):
-    """Shared initial weights and White-POV forward pass for both input paths."""
+def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, feature_transformer,
+                       *, stm_first=False):
+    """Raw output. Only the F1 streaming trainer requests mover POV."""
+    if stm_first:
+        check_stm_head(hidden_size, layer2_size or layer3_size, 1200)
     key = jax.random.PRNGKey(seed)
     key, k1, k2, k3, k4 = jax.random.split(key, 5)
     params = {
@@ -1847,7 +1857,10 @@ def build_halfkp_model(jax, jnp, seed, hidden_size, layer2_size, layer3_size, fe
                 indices[:, BLACK_PERSPECTIVE, :],
                 mask[:, BLACK_PERSPECTIVE, :],
             )
-        _ = stm
+        if stm_first:
+            # Keep both sparse gathers in physical order. Select only two H512 vectors.
+            us_white = stm[:, None] == 1
+            white, black = jnp.where(us_white, white, black), jnp.where(us_white, black, white)
         hidden = jnp.clip(jnp.concatenate([white, black], axis=1), 0.0, 1.0)
         if layer3_size > 0:
             hidden2 = hidden @ p["w2"] + p["b2"]
