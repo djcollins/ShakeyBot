@@ -11,6 +11,7 @@ from training import halfkp_train as hp
 from .common import check, digest, save, sha
 from .source import Volume, COUNTERS, LIB, windows
 from .model import Model, shuffle
+from . import comparison
 
 
 def buffered(iterator):
@@ -138,9 +139,15 @@ def train(root,volumes,cfg,run_id,model,state,stop,args,report,panel,totals):
 def validate(root,volumes,cfg,run_id,model,checksum,report,stop,interval,totals):
     path=root/"validation.json"
     progress=dict(run=run_id,model=checksum,volume=0,cursor=0,**new_metrics())
+    if model.deep:
+        model.load_control(cfg)
+        progress.update(comparison=comparison.empty(cfg["baseline"]["checkpoint"]),e1=new_metrics())
     if path.exists():
         saved=json.loads(path.read_text())
         if saved["run"]==run_id and saved["model"]==checksum:
+            if model.deep:
+                check(saved["comparison"]["checkpoint"]==cfg["baseline"]["checkpoint"],
+                      "E1 validation checkpoint changed")
             progress=saved
     last=time.monotonic()
     for idx in range(progress["volume"],len(volumes)):
@@ -159,6 +166,14 @@ def validate(root,volumes,cfg,run_id,model,checksum,report,stop,interval,totals)
                     if stop.exists():
                         return None
     check(sum(progress["counts"])==totals["validation"],"Held-out row mismatch")
+    if model.deep:
+        e1=progress["e1"]
+        check(sum(e1["counts"])==totals["validation"] and e1["counts"]==progress["counts"],
+              "E1 validation counts differ")
+        mae=sum(e1["sums"])/totals["validation"]
+        check(abs(mae-cfg["baseline"]["mae_cp"])<0.01,
+              f"Frozen E1 MAE differs from its original result ({mae:.6f} cp)")
+        report("compared",e1_mae_cp=mae,e1_seconds=round(progress["comparison"]["e1_seconds"],2))
     return progress
 
 
@@ -184,6 +199,10 @@ def execute(root,cfg,args,report,stop):
         steps=(totals["train"]+cfg["batch"]-1)//cfg["batch"]
         check(totals==control["totals"] and steps==control["step"],
               "Audit counts or expected updates differ from baseline")
+        if "panels" in control:
+            offsets=[json.loads((root/f"audit-{i:05d}.json").read_text())["panel"]
+                     for i in range(len(volumes))]
+            check(offsets==control["panels"],"Fixed validation sample differs from E1")
         report("baseline_matched",run=control["run"],expected_updates=steps)
     if args.action=="audit":
         report("ready",**totals)
@@ -211,6 +230,13 @@ def execute(root,cfg,args,report,stop):
                 mae_cp=sum(metrics["sums"])/sum(metrics["counts"]),
                 material=hp.bucket_stats_from_sums(metrics["sums"],metrics["counts"]),
                 export_sha256=sha(root/"halfkp_model.txt"),peak_rss_mib=memory())
+    if model.deep:
+        e1=metrics["e1"]
+        e1_mae=sum(e1["sums"])/totals["validation"]
+        result.update(metric_pov="white",
+                      e1_mae_cp=e1_mae,e1_material=hp.bucket_stats_from_sums(e1["sums"],e1["counts"]),
+                      comparison=comparison.summary(metrics["comparison"],totals["validation"],
+                                                    result["mae_cp"],e1_mae))
     save(done,result)
     report("complete",step=state["step"],trained=state["trained"],mae_cp=result["mae_cp"],
            model=str(root/"halfkp_model.txt"),peak_rss_mib=memory())

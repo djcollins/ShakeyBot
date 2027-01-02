@@ -68,6 +68,51 @@ bash training/wsl.sh train verify --run-dir out/e1
 python training/halfkp_train.py quantize --input out/e1/halfkp_model.txt --output out/e1/halfkp_quant.txt
 ```
 
+## A1 · One eight-unit hidden layer on E1
+
+Use a completed E1 control. The new model starts from the same seeded H512
+feature weights and zero shared table. It trains from scratch. The concatenated
+White and Black CReLU activations feed a 1024 × 8 matrix, a bias, another CReLU
+and a single linear White score. Search still converts that score for Black
+and applies its usual tempo. No new engine format or binary is required.
+
+```powershell
+$a1 = @('--archive', 'out/archives/lichess-d4-00001.7z', '--run-dir', 'out/a1', '--factorisation', 'psqt-v1', '--hidden2-size', '8', '--baseline-dir', 'out/e1')
+.\training\wsl.cmd train start @a1 --dry-run
+.\training\wsl.cmd train start @a1
+.\training\wsl.cmd train verify --run-dir out/a1 --quantize-to out/a1/quant.txt
+```
+
+Keep the E1 control checkpoint in place until A1 finishes. Run schema 6
+pins the archive hashes, E1 checkpoint, encoder, configuration, validation
+sample offsets and row counts. Resume with `train resume --run-dir out/a1`.
+During final validation both networks score the same rows. The trainer
+requires the original E1 MAE within 0.01 cp. The result includes material
+and side-to-move metrics in White POV.
+
+The folded float export uses `SHAKEYBOT_HALFKP_WP_2L_V1`. Verification
+compares the unfused training parameters against the folded float and C++
+scores. It checks integer headroom and scales each weight tensor independently
+up to 32,768. The second layer clips at the product of the input and second
+weight scales. The final bias uses the product of all three scales.
+On a sample of retained nonterminal validation positions, rounded quantisation
+error must average at most 0.5 cp with a maximum of 2 cp. Both C++ integer
+paths must match the independent integer scores exactly. The verified
+`SHAKEYBOT_HALFKP_WP_2L_QUANT_V1` file requires a new destination.
+
+To measure the cost separately from playing strength, run this with the
+Windows Python environment and an empty output filename.
+
+```powershell
+python -m training.streaming.benchmark_a1 --engine build/bin/ShakeyBot.exe --control out/e1/halfkp_quant.txt --candidate out/a1/quant.txt --output out/a1/nps.json
+```
+
+This checks the accumulator and compares the E1 model with a temporary
+eight-unit representation of the same scores. Scores, nodes, depths, moves,
+principal variations, transposition hits and accumulator updates must match
+across all paired searches. The trained candidate also runs those positions
+but can explore different trees. Use a timed match to judge playing strength.
+
 ## Data and model
 
 - Inputs are corrected 7-Zip volumes with SHA-256 sidecars and producer provenance. Each solid group is read into bounded RAM and checked for size, order, CRC, member digest and decompressor success before release. The archive reader has a 512 MiB limit per uncompressed group. No CSV extraction directory is needed.
@@ -76,7 +121,7 @@ python training/halfkp_train.py quantize --input out/e1/halfkp_model.txt --outpu
 - The validation target is 50 buckets per thousand using `fnv1a64_canonical_symmetry_v1`. The split and known small feature overlap are unchanged. The first four occurrences are retained in either split. Every retained position produces the original and colour-inverted variants. Horizontal reflection and its colour inverse require no castling rights.
 - C++ reads chunks of up to 10,000 source rows. Twenty worker threads call the same native encoding and transformation functions as the reference preprocessor. Workers write directly into Python-owned NumPy buffers with 188 bytes per example. Outstanding work is bounded, and the consumer always sees source order before shuffling.
 - Shuffle each window of 25 chunks independently using PCG64 keyed by seed, volume index and starting source row. Window boundaries follow complete chunks. Up to one future window is prepared while the GPU uses the current one. Partial 65,536-example batches carry across windows and volumes. The final batch is padded once. A loss mask excludes padding and divides by the actual example count.
-- H512, White POV, float32, a ±1,200 cp training clip, Huber delta 0.1, AdamW at 0.001 with weight decay 0.00001. The optimizer spans the entire epoch. The public engine converts the White score for Black and applies tempo. The network architecture stays unchanged.
+- H512, White POV, float32, a ±1,200 cp training clip, Huber delta 0.1, AdamW at 0.001 with weight decay 0.00001. The optimizer spans the entire epoch. The public engine converts the White score for Black and applies tempo. The default model uses a direct linear output.
 - Quick checks use a fixed sample of up to about 65,536 held-out examples across the input list. The final validation pass reads the archives again with the final weights frozen. MAE is the global sum of absolute differences from clipped targets in centipawns divided by actual examples. Six material buckets are reported separately. Each training example contributes one update opportunity, regardless of the extra audit and validation reads.
 
 ## Recovery and outputs

@@ -24,7 +24,9 @@
 !/streaming/__init__.py
 !/streaming/__main__.py
 !/streaming/check_engine.cpp
+!/streaming/benchmark_a1.py
 !/streaming/common.py
+!/streaming/comparison.py
 !/streaming/legacy.py
 !/streaming/model.py
 !/streaming/run.py

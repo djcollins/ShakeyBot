@@ -14,10 +14,10 @@ import py7zr
 
 from training import dataset_contract as dc
 from training import halfkp_train as hp
-from .common import WORK,save,sha,uses_factorisation,FACTORISATION
+from .common import WORK,save,sha,uses_factorisation,FACTORISATION,A1
 from .source import DTYPE,Volume,Encoder,windows
 from .model import Model,batches,fold,shuffle
-from .verify import checkpoint_parameters,reference
+from .verify import checkpoint_parameters,reference,quantisation_check,integer_reference,rounded_cp
 from .__main__ import main
 
 DATA=(Path(__file__).parents[1]/"tests/golden_valid.csv").read_text().splitlines()[1:]
@@ -191,6 +191,75 @@ class Streaming(unittest.TestCase):
                                    hp.predict_numpy(fold(trained),*inputs),atol=1e-6)
         self.assertIn("psqt",trained)
         self.assertNotIn("psqt",fold(trained))
+
+    def test_a1_schema(self):
+        self.assertTrue(uses_factorisation(A1))
+        for change in (dict(hidden2=0),dict(hidden2=16),dict(score_pov="mover"),
+                       dict(version=2),dict(hidden=256),dict(activation="screlu"),
+                       dict(output_heads=4),dict(factorisation=None)):
+            with self.assertRaises(ValueError):
+                uses_factorisation(dict(A1,**change))
+        with self.assertRaises(ValueError):
+            uses_factorisation(dict(version=2,factorisation=FACTORISATION,hidden2=8))
+
+    def test_a1_seed_gradients_checkpoint_and_pov(self):
+        cfg=dict(A1,batch=32,seed=1,lr=.001,weight_decay=1e-5,huber=.1)
+        e1=Model({k:cfg[k] for k in ("hidden","batch","seed","lr","weight_decay","huber",
+                                      "factorisation")} | dict(version=2))
+        a=Model(cfg)
+        for key in ("w1","b1","psqt"):
+            np.testing.assert_array_equal(a.params[key],e1.params[key])
+        self.assertFalse(np.any(a.params["psqt"]))
+        self.assertEqual(a.params["w2"].shape,(1024,8))
+        self.assertEqual(a.params["w3"].shape,(8,))
+        start=a.jax.device_get(a.params)
+        raw=("\n".join(DATA)+"\n").encode()
+        _,rows,_=Encoder(1)(("test",0,len(DATA),raw,bytes(len(DATA))))
+        steps,n,_=a.train(rows,np.arange(len(rows)),True)
+        trained=a.jax.device_get(a.params)
+        for key in trained:
+            self.assertTrue(np.any(start[key]!=trained[key]),key)
+        i,m,s=(rows[k] for k in ("i","m","s"))
+        expected=reference(trained,i,m,s)
+        np.testing.assert_allclose(expected,hp.predict_numpy(fold(trained),i,m,s),atol=1e-6)
+        np.testing.assert_array_equal(a.predict(a.params,i,m,s),a.predict(a.params,i,m,1-s))
+        with a.jax.default_matmul_precision("highest"):
+            np.testing.assert_allclose(expected,a.predict(a.params,i,m,s),atol=2e-5)
+        state=dict(generation=0,step=steps,trained=n,offered=n,phase="validate")
+        checksum=a.checkpoint(self.root,"a1",state)
+        restored=Model(cfg)
+        self.assertEqual(restored.restore(self.root,"a1"),(state,checksum))
+        for x,y in zip(a.jax.tree.leaves((a.params,a.opt)),
+                       a.jax.tree.leaves((restored.params,restored.opt)),strict=True):
+            np.testing.assert_array_equal(x,y)
+        with self.assertRaises(ValueError):
+            e1.restore(self.root,"a1")
+        a.export(self.root,rows)
+        with (self.root/"halfkp_model.txt").open() as f:
+            self.assertEqual(f.readline().strip(),"SHAKEYBOT_HALFKP_WP_2L_V1")
+            self.assertEqual(f.readline().strip(),"40960 512 8")
+
+    def test_a1_integer_limits(self):
+        np.testing.assert_array_equal(rounded_cp(np.array([-1.5,-0.5,0.49,0.5,1.5])),[-2,-1,0,1,2])
+        i=np.zeros((1,2,1),np.int32)
+        m=np.ones_like(i)
+        # Both perspectives saturate. Two products sum to exactly INT32_MIN.
+        q=dict(w1_q=np.array([[32767]],np.int16),b1_q=np.array([1],np.int32),
+               w2_q=np.full((2,8),-32768,np.int16),b2_q=np.full(8,2**31+2**29,np.int64),
+               w3_q=np.full(8,-4096,np.int16),b3_q=0,activation_scale=32768,
+               layer2_weight_scale=32768,output_weight_scale=32768,output_scale_cp=1200)
+        np.testing.assert_array_equal(integer_reference(q,i,m),[-600])
+        p=dict(w1=np.zeros((40960,1),np.float32),b1=np.ones(1,np.float32),
+               w2=np.zeros((2,8),np.float32),b2=np.full(8,.25,np.float32),
+               w3=np.full(8,.125,np.float32),b3=np.float32(-.125))
+        args=(1200,i,m,np.array([1]),np.array([150]))
+        result,pred,_=quantisation_check(p,*args)
+        np.testing.assert_array_equal(result["b2_q"],np.full(8,2**28))
+        self.assertEqual(result["b3_q"],-2**42)
+        np.testing.assert_array_equal(pred,[150])
+        for name in ("b1","b2","b3","w2"):
+            with self.assertRaises(ValueError):
+                quantisation_check(dict(p,**{name:np.full_like(p[name],1e18)}),*args)
 
     def test_control_guard(self):
         archive=self.root/"sample.7z"
